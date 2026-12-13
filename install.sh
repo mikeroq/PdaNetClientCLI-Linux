@@ -96,7 +96,7 @@ install_dependencies() {
     manager_path="$(command -v apt-get)"
     packages=(
       adb bash coreutils curl dnscrypt-proxy gawk grep iproute2 libc-bin
-      nftables policykit-1 python3 redsocks systemd util-linux
+      nftables polkitd pkexec python3 redsocks systemd util-linux
     )
   elif command -v pacman >/dev/null 2>&1; then
     manager="pacman"
@@ -118,8 +118,9 @@ install_dependencies() {
     return
   fi
 
-  command -v pkexec >/dev/null 2>&1 \
-    || die "pkexec is required to install system packages."
+  if ! command -v pkexec >/dev/null 2>&1; then
+    die "pkexec is required to install system packages. On Debian/Ubuntu, install polkitd and pkexec with sudo apt-get install polkitd pkexec, then retry."
+  fi
   info "Installing missing packages with $manager: ${missing[*]}"
   case "$manager" in
     dnf)
