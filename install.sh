@@ -26,6 +26,7 @@ Usage: ./install.sh [OPTIONS]
 Installs PdaNet and all of its runtime dependencies.
 
 Options:
+  --with-tray      Install the optional GTK desktop indicator
   --skip-packages  Do not install or verify distribution packages
   --skip-system    Do not install files under /etc
   -h, --help       Show this help
@@ -36,29 +37,29 @@ install_system_files() {
   (( EUID == 0 )) || die "--install-system must run as root."
   [[ -d "$SYSTEM_SOURCE_DIR" ]] || die "Missing system source directory."
 
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/nftables-pdanet.nft" \
     /etc/nftables-pdanet.nft
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/redsocks-pdanet.conf" \
     /etc/redsocks-pdanet.conf
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/dnscrypt-proxy-pdanet.toml" \
     /etc/dnscrypt-proxy-pdanet.toml
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/dnscrypt-proxy-pdanet-usb.toml" \
     /etc/dnscrypt-proxy-pdanet-usb.toml
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/systemd/system/pdanet-redsocks.service" \
     /etc/systemd/system/pdanet-redsocks.service
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/systemd/system/pdanet-dnscrypt.service" \
     /etc/systemd/system/pdanet-dnscrypt.service
-  /usr/bin/install -D -m 0644 \
+  install -D -m 0644 \
     "$SYSTEM_SOURCE_DIR/systemd/system/pdanet-usb-dnscrypt.service" \
     /etc/systemd/system/pdanet-usb-dnscrypt.service
 
-  /usr/bin/systemctl daemon-reload
+  systemctl daemon-reload
   ok "Installed system configuration and refreshed systemd."
 }
 
@@ -109,6 +110,14 @@ install_dependencies() {
     die "Supported package manager not found (dnf, apt-get, or pacman)."
   fi
 
+  if (( with_tray )); then
+    case "$manager" in
+      dnf) packages+=(python3-gobject gtk3 libayatana-appindicator-gtk3) ;;
+      apt) packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1) ;;
+      pacman) packages+=(python-gobject gtk3 libayatana-appindicator) ;;
+    esac
+  fi
+
   for package in "${packages[@]}"; do
     package_is_installed "$manager" "$package" || missing+=("$package")
   done
@@ -151,7 +160,14 @@ install_user_files() {
   install -m 0755 \
     "$PROJECT_DIR/libexec/pdanet-usb-helper" \
     "$helper_target"
-  ok "Installed pdanet and its USB helper under $HOME/.local."
+  ok "Installed $command_target and $helper_target."
+  if (( with_tray )); then
+    local tray="$USER_BIN_DIR/pdanet-tray"
+    local desktop="${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.pdanet.Tray.desktop"
+    install -m 0755 "$PROJECT_DIR/bin/pdanet-tray" "$tray"
+    "$tray" --desktop-entry | install -Dm 0644 /dev/stdin "$desktop"
+    ok "Installed $tray and desktop entry."
+  fi
 }
 
 verify_installation() {
@@ -159,7 +175,7 @@ verify_installation() {
   local helper_target="$USER_LIBEXEC_DIR/pdanet-usb-helper"
   local required
   local -a required_commands=(
-    adb awk bash curl dnscrypt-proxy getent grep ip journalctl logger nft
+    adb awk bash curl dnscrypt-proxy flock getent grep ip journalctl logger nft
     nohup python3 redsocks resolvectl ss systemctl timeout
   )
   local -a missing_commands=()
@@ -176,10 +192,12 @@ verify_installation() {
   ok "CLI syntax and USB protocol self-test passed."
 }
 
+with_tray=0
 skip_packages=0
 skip_system=0
 while (( $# > 0 )); do
   case "$1" in
+    --with-tray) with_tray=1 ;;
     --skip-packages) skip_packages=1 ;;
     --skip-system) skip_system=1 ;;
     -h|--help)
@@ -194,6 +212,9 @@ while (( $# > 0 )); do
   shift
 done
 
+if (( with_tray && EUID == 0 )); then
+  die "Install the tray as your desktop user."
+fi
 info "Installing PdaNet"
 (( skip_packages == 1 )) || install_dependencies
 install_user_files
@@ -202,7 +223,7 @@ if (( skip_system == 0 )); then
   command -v pkexec >/dev/null 2>&1 \
     || die "pkexec is required to install files under /etc."
   info "Installing system configuration through PolicyKit"
-  pkexec /usr/bin/bash "$PROJECT_DIR/install.sh" --install-system
+  pkexec "$(type -P bash)" "$PROJECT_DIR/install.sh" --install-system
 fi
 
 verify_installation

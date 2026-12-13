@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Optional desktop frontend. All connection work belongs to pdanet."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+APP_ID = "org.pdanet.Tray"
+EXECUTABLE = Path(__file__).resolve()
+CLI = EXECUTABLE.with_name("pdanet")
+CONFIG_HOME = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
+AUTOSTART = CONFIG_HOME / "autostart" / (APP_ID + ".desktop")
+MODES = {None: "None", "wifi": "Wi-Fi", "usb": "USB"}
+ICONS = {
+    "disconnected": "network-offline-symbolic",
+    "connecting": "network-transmit-symbolic",
+    "connected": "network-transmit-receive-symbolic",
+    "disconnecting": "network-receive-symbolic",
+    "error": "dialog-error-symbolic",
+}
+
+
+def desktop_entry():
+    path = str(EXECUTABLE).replace("%", "%%")
+    for char in '\\"$`':
+        path = path.replace(char, "\\" + char)
+    path = path.replace("\\", "\\\\")
+    return f"""[Desktop Entry]
+Type=Application
+Name=PdaNet Tray
+Exec="{path}"
+Icon=network-transmit-receive
+Categories=Network;
+Terminal=false
+"""
+
+
+def parse_status(output):
+    data = json.loads(output)
+    state, mode = data["state"], data["mode"]
+    if (state == "connected" and mode in ("wifi", "usb")
+            or state == "disconnected" and mode is None
+            or state == "error" and mode in MODES):
+        return state, mode
+    raise ValueError("Invalid PdaNet status")
+
+
+def commands(state, mode):
+    actions = {"logs": ("usb", "logs") if mode == "usb" else ("logs",)}
+    if state == "disconnected":
+        actions.update(wifi=("on",), usb=("usb",))
+    if mode and state in ("connected", "error"):
+        actions["disconnect"] = ("usb", "off") if mode == "usb" else ("off",)
+    if state == "connected":
+        actions["test"] = ("test",)
+    return actions
+
+
+def run_cli(args):
+    try:
+        result = subprocess.run(
+            [str(CLI), *args], stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, errors="replace", env=dict(os.environ, PDANET_POLKIT="1"),
+            timeout=10 if args[0] == "status" else None,
+        )
+        if result.returncode:
+            return False, result.stderr.strip() or result.stdout.strip() or "Command failed"
+        return True, result.stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def dispatch(args, callback):
+    def worker():
+        GLib.idle_add(callback, *run_cli(args))
+    threading.Thread(target=worker, daemon=True).start()
+
+
+class Tray:
+    def __init__(self, app):
+        self.app = app
+        self.current = None
+        self.busy = False
+        self.polling = False
+        self.generation = 0
+        self.indicator = Indicator.Indicator.new(
+            APP_ID, ICONS["disconnected"], Indicator.IndicatorCategory.APPLICATION_STATUS)
+        menu = Gtk.Menu()
+
+        def item(label, callback=None):
+            row = Gtk.MenuItem(label=label)
+            if callback:
+                row.connect("activate", callback)
+            else:
+                row.set_sensitive(False)
+            menu.append(row)
+            return row
+
+        self.status = item("Checking…")
+        self.mode = item("Mode —")
+        menu.append(Gtk.SeparatorMenuItem())
+        self.items = {}
+        for key, label in (("wifi", "Connect Wi-Fi"), ("usb", "Connect USB"),
+                           ("disconnect", "Disconnect"), ("test", "Test connection"),
+                           ("logs", "View logs")):
+            self.items[key] = item(label, lambda _, action=key: self.start(action))
+            self.items[key].set_sensitive(False)
+        menu.append(Gtk.SeparatorMenuItem())
+        toggle = Gtk.CheckMenuItem(label="Start at login")
+        toggle.set_active(AUTOSTART.is_file())
+        toggle.connect("toggled", self.toggle_login)
+        menu.append(toggle)
+        item("Quit", lambda _: app.quit())
+        menu.show_all()
+        self.indicator.set_menu(menu)
+        self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+        GLib.timeout_add_seconds(5, self.refresh)
+        self.refresh()
+
+    def notify(self, message):
+        notification = Gio.Notification.new("PdaNet")
+        notification.set_body(GLib.markup_escape_text(message[:400]))
+        self.app.send_notification(None, notification)
+
+    def toggle_login(self, item):
+        try:
+            if item.get_active():
+                AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+                AUTOSTART.write_text(desktop_entry())
+            elif AUTOSTART.exists():
+                AUTOSTART.unlink()
+        except OSError as exc:
+            item.set_active(AUTOSTART.is_file())
+            self.notify(str(exc))
+
+    def render(self, state, mode):
+        self.indicator.set_icon_full(ICONS[state], state.title())
+        self.status.set_label(state.title())
+        self.mode.set_label("Mode: " + MODES[mode])
+        enabled = commands(*self.current) if not self.busy else {}
+        for key, item in self.items.items():
+            item.set_sensitive(key in enabled)
+
+    def refresh(self):
+        if not EXECUTABLE.exists():
+            self.app.quit()
+            return False
+        if not self.busy and not self.polling:
+            self.polling = True
+            generation = self.generation
+            dispatch(("status", "--json"),
+                     lambda ok, out: self.updated(generation, ok, out))
+        return True
+
+    def updated(self, generation, success, output):
+        self.polling = False
+        if generation != self.generation:
+            self.refresh()
+            return
+        try:
+            snapshot = parse_status(output) if success else ("error", None)
+        except (ValueError, KeyError, TypeError):
+            snapshot = ("error", None)
+        state, mode = snapshot
+        if snapshot != self.current and (self.current or state == "error"):
+            if state == "error":
+                self.notify("Check PdaNet status and logs." if success else output)
+            elif state == "connected":
+                self.notify("Connected via " + MODES[mode])
+            elif self.current[1]:
+                self.notify("Disconnected")
+        self.current = snapshot
+        self.render(*snapshot)
+
+    def start(self, action):
+        if self.busy or not self.current:
+            return
+        args = commands(*self.current).get(action)
+        if not args:
+            return
+        # Discard any status sample taken before this command started.
+        self.generation += 1
+        self.busy = True
+        if action in ("wifi", "usb"):
+            self.render("connecting", action)
+        elif action == "disconnect":
+            self.render("disconnecting", self.current[1])
+        else:
+            self.render(*self.current)
+        dispatch(args, lambda ok, out: self.finished(action, ok, out))
+
+    def finished(self, action, success, output):
+        if not success:
+            self.notify(output)
+        elif action == "logs":
+            self.show_logs(output)
+        elif action == "test":
+            self.notify("Connection test passed")
+        self.busy = False
+        if not success:
+            self.render("error", self.current[1])
+        else:
+            self.refresh()
+
+    def show_logs(self, output):
+        window = Gtk.ApplicationWindow(application=self.app, title="PdaNet logs")
+        window.set_default_size(720, 400)
+        scroll = Gtk.ScrolledWindow()
+        view = Gtk.TextView(editable=False, monospace=True, cursor_visible=False)
+        view.get_buffer().set_text(output)
+        scroll.add(view)
+        window.add(scroll)
+        window.show_all()
+
+
+def activate(app):
+    if not hasattr(app, "tray"):
+        app.hold()
+        app.tray = Tray(app)
+
+
+if __name__ == "__main__":
+    if os.geteuid() == 0:
+        sys.exit("Run pdanet-tray as your desktop user.")
+    if sys.argv[1:] == ["--desktop-entry"]:
+        print(desktop_entry(), end="")
+        sys.exit()
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
+    except (ImportError, ValueError) as exc:
+        sys.exit(f"{exc}. Install tray dependencies with ./install.sh --with-tray")
+    app = Gtk.Application(application_id=APP_ID)
+    app.connect("activate", activate)
+    sys.exit(app.run(sys.argv))

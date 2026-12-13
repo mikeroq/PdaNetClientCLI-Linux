@@ -1,0 +1,99 @@
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+# The controller and command runner can be tested without a graphical session.
+loader = importlib.machinery.SourceFileLoader(
+    "tray", str(Path(__file__).resolve().parents[1] / "bin/pdanet-tray"))
+tray = importlib.util.module_from_spec(importlib.util.spec_from_loader("tray", loader))
+loader.exec_module(tray)
+
+
+class TrayTests(unittest.TestCase):
+    def setUp(self):
+        self.tray = tray.Tray.__new__(tray.Tray)
+        self.tray.current = None
+        self.tray.generation = 0
+        self.tray.busy = self.tray.polling = False
+        self.tray.notify = Mock()
+        self.tray.render = Mock()
+        self.queue = []
+        runner = patch.object(tray, "dispatch", lambda *args: self.queue.append(args))
+        runner.start()
+        self.addCleanup(runner.stop)
+
+    def complete(self, args, output, success=True):
+        command, callback = self.queue.pop(0)
+        self.assertEqual(command, args)
+        callback(success, output)
+
+    def poll(self, data):
+        self.tray.refresh()
+        self.complete(("status", "--json"), data)
+
+    def test_transitions_and_exclusion(self):
+        self.poll('{"state":"disconnected","mode":null}')
+        self.tray.notify.assert_not_called()
+        self.tray.refresh()
+        self.tray.start("usb")
+        self.tray.start("wifi")
+        self.tray.refresh()
+        self.tray.render.assert_called_with("connecting", "usb")
+        self.assertEqual(len(self.queue), 2)
+        self.complete(("status", "--json"), "stale")
+        self.complete(("usb",), "")
+        self.poll('{"state":"connected","mode":"usb"}')
+        self.tray.notify.assert_called_once_with("Connected via USB")
+        self.tray.start("test")
+        self.complete(("test",), "ok")
+        self.poll('{"state":"connected","mode":"usb"}')
+        self.tray.start("disconnect")
+        self.tray.render.assert_called_with("disconnecting", "usb")
+        self.complete(("usb", "off"), "")
+        self.poll('{"state":"disconnected","mode":null}')
+        self.tray.notify.assert_called_with("Disconnected")
+
+    def test_failure_and_external_change(self):
+        self.poll('{"state":"disconnected","mode":null}')
+        self.tray.start("wifi")
+        self.complete(("on",), "Denied", False)
+        self.tray.notify.assert_called_with("Denied")
+        self.tray.render.assert_called_with("error", None)
+        self.poll('{"state":"connected","mode":"wifi"}')
+        self.tray.notify.assert_called_with("Connected via Wi-Fi")
+        self.tray.start("usb")
+        self.assertFalse(self.queue)
+        self.tray.start("disconnect")
+        self.complete(("off",), "")
+        self.poll("bad json")
+        self.assertEqual(self.tray.current, ("error", None))
+        self.assertEqual(tray.commands(*self.tray.current), {"logs": ("logs",)})
+        self.assertEqual(tray.commands("error", "usb")["logs"], ("usb", "logs"))
+
+    def test_autostart(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "autostart" / "org.pdanet.Tray.desktop"
+            with patch.object(tray, "AUTOSTART", path):
+                item = Mock()
+                item.get_active.return_value = True
+                self.tray.toggle_login(item)
+                self.assertEqual(path.read_text(), tray.desktop_entry())
+                item.get_active.return_value = False
+                self.tray.toggle_login(item)
+                self.assertFalse(path.exists())
+
+    @patch.object(tray.subprocess, "run")
+    def test_invocation(self, run):
+        run.return_value = Mock(returncode=0, stdout="output")
+        self.assertEqual(tray.run_cli(("on",)), (True, "output"))
+        self.assertEqual(run.call_args.args[0], [str(tray.CLI), "on"])
+        self.assertEqual(run.call_args.kwargs["env"]["PDANET_POLKIT"], "1")
+        run.side_effect = FileNotFoundError("missing")
+        self.assertEqual(tray.run_cli(("logs",)), (False, "missing"))
+
+
+if __name__ == "__main__":
+    unittest.main()

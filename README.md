@@ -3,7 +3,7 @@
 A standalone Linux client for PdaNet+ Wi-Fi proxy and USB tethering modes.
 It does not use Android's built-in tethering APIs.
 
-**NOTE:** Currently only tested on my own machine (Fedora Linux 43).
+The original CLI was tested on Fedora Linux 43. Desktop and distribution coverage is limited.
 
 ## Install
 
@@ -26,6 +26,52 @@ The installer:
 The systemd services are installed but are not enabled at boot. The CLI
 starts and stops them as needed.
 
+## Optional system tray
+
+Run the installer as your regular desktop user. A plain `./install.sh` keeps
+the CLI independent of GTK. To add the tray to a new or existing installation,
+run
+
+```bash
+./install.sh --with-tray
+~/.local/bin/pdanet-tray
+```
+
+You can also launch **PdaNet Tray** from the desktop application menu. The
+indicator targets Xfce/Xubuntu with the Status Tray panel plugin. Other
+desktops with AppIndicator or StatusNotifier support, such as KDE Plasma,
+can host it. GNOME may need an AppIndicator extension. Use a desktop session
+with D-Bus, a PolicyKit authentication agent and a notification service.
+Only one instance runs per session. The tray refuses to run as root.
+
+- Join the phone's Wi-Fi Direct network before choosing **Connect Wi-Fi**.
+  For **Connect USB**, enable USB debugging and USB Tether on the phone and
+  authorize ADB. With multiple devices, select one in the CLI as described below.
+- The indicator shows the connection mode and changes icon while connecting,
+  connected, disconnecting, disconnected or in error. Disconnect before
+  changing modes. The tray invokes the adjacent CLI with `PDANET_POLKIT=1`
+  for desktop authorization. Terminal commands continue to use `sudo` by default.
+- **Test connection** runs the CLI's DNS and HTTPS checks on the active
+  connection. **View logs** displays the USB helper log in USB mode and the
+  service journal otherwise. Journal access depends on your user permissions.
+- **Start at login** adds or removes a per-user XDG autostart entry. It starts
+  only the indicator. **Quit** leaves tethering active.
+- Every five seconds the tray reads `pdanet status --json`, including changes
+  made from a terminal. The result is one object such as
+  `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`
+  or `error`. Mode is `wifi`, `usb` or `null` when no mode is identified.
+  This reports local configuration and service health. Use the connection
+  test to check Internet access. Plain `pdanet status` retains the detailed report.
+
+## Removal
+
+Run `./uninstall.sh` as the installing user from this checkout. It requests
+PolicyKit authorization to disconnect PdaNet and remove its systemd units,
+configuration and runtime files. It also removes the user executables, launcher
+and autostart entry. Shared packages stay installed. If you changed the install
+directories or XDG paths, use the same environment for removal. For an inactive
+user-only installation made with `--skip-system`, use `./uninstall.sh --skip-system`.
+
 ## Dependencies
 
 The installer checks the native package database and installs only missing
@@ -34,8 +80,17 @@ packages. The exact package names are:
 | Distribution          | Packages                                                                                                                       |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | Fedora / DNF          | `android-tools bash coreutils curl dnscrypt-proxy gawk glibc grep iproute nftables polkit python3 redsocks systemd util-linux` |
-| Debian / Ubuntu / APT | `adb bash coreutils curl dnscrypt-proxy gawk grep iproute2 libc-bin nftables policykit-1 python3 redsocks systemd util-linux`  |
+| Debian / Ubuntu / APT | `adb bash coreutils curl dnscrypt-proxy gawk grep iproute2 libc-bin nftables polkitd pkexec python3 redsocks systemd util-linux`  |
 | Arch / Pacman         | `android-tools bash coreutils curl dnscrypt-proxy gawk glibc grep iproute2 nftables polkit python redsocks systemd util-linux` |
+
+Only `--with-tray` adds the following packages for Python GObject bindings,
+GTK 3 and AyatanaAppIndicator.
+
+| Distribution | Additional packages |
+| --- | --- |
+| Fedora | `python3-gobject gtk3 libayatana-appindicator-gtk3` |
+| Debian / Ubuntu | `python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1` |
+| Arch | `python-gobject gtk3 libayatana-appindicator` |
 
 The main components are ADB for the USB transport, Python for the USB
 tunnel helper, iproute and nftables for routing, redsocks for Wi-Fi proxy
@@ -105,9 +160,22 @@ The Wi-Fi mode transparently carries TCP and DNS through PdaNet's HTTP
 proxy. It does not carry ICMP or arbitrary UDP, so use `pdanet test`
 instead of `ping`.
 
+## Tests
+
+Run these from the checkout as a regular user. They use stubs for network
+changes and temporary directories for installation and removal.
+
+```bash
+bash tests/usb-selection.sh
+bash tests/integration.sh
+python3 tests/test_tray.py
+```
+
 ## Files
 
 - `bin/pdanet`: lifecycle CLI for Wi-Fi and USB modes
+- `bin/pdanet-tray` runs the optional desktop indicator
+- `uninstall.sh` removes the installation
 - `libexec/pdanet-usb-helper`: Linux TUN to PdaNet protocol bridge
 - `system/etc`: nftables, redsocks, dnscrypt-proxy, and systemd files
 - `install.sh`: dependency and file installer
