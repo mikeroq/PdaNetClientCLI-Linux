@@ -66,7 +66,7 @@ Commands:
   on              Enable transparent TCP and DNS proxying
   off             Disable proxying and restore normal DNS
   restart         Disable and re-enable proxying
-  status          Show the current proxy state
+  status [--json] Show the current proxy state
   test            Test DNS and HTTPS through the transparent proxy
   speedtest       Measure download and upload speed through PdaNet
   logs [LINES]    Show recent service logs (default: 50 lines)
@@ -86,9 +86,24 @@ EOF
 }
 
 require_root() {
-  if (( EUID != 0 )); then
-    exec sudo -- "$0" "$@"
+  (( EUID != 0 )) || return 0
+  local -a command=("$(readlink -f -- "$0")" "$@")
+  if [[ "$1" == usb && "$2" == on ]]; then
+    command=("$(type -P env)" "PDANET_ADB_SERIAL=$PDANET_ADB_SERIAL" "${command[@]}")
   fi
+  if [[ ${PDANET_POLKIT:-0} == 1 ]]; then
+    exec pkexec "${command[@]}"
+  fi
+  exec sudo -- "${command[@]}"
+}
+
+# Hold the same lock across restart, nested cleanup and uninstallation.
+operation_locked=0
+lock_operation() {
+  (( operation_locked == 0 )) || return 0
+  exec 9>/run/pdanet.lock
+  flock -n 9 || die "Another PdaNet operation is in progress."
+  operation_locked=1
 }
 
 need_cmd() {
@@ -276,6 +291,7 @@ turn_on() {
   local iface
 
   require_root on
+  lock_operation
 
   if [[ -d "$PDANET_USB_STATE_DIR" ]] \
       || systemctl is-active --quiet "$USB_DNS_SERVICE"; then
@@ -354,15 +370,13 @@ turn_off() {
   local iface
 
   require_root off
+  lock_operation
   if [[ -d "$PDANET_USB_STATE_DIR" ]]; then
     usb_turn_off
   else
     systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
   fi
   iface="$(saved_iface)"
-  if [[ -z "$iface" ]]; then
-    iface="${PDANET_IFACE:-$(default_iface)}"
-  fi
 
   printf 'Disabling PdaNet proxy\n'
   step 1 3 "Restoring normal system DNS..."
@@ -393,6 +407,11 @@ show_status() {
     overall="enabled"
   else
     overall="disabled"
+  fi
+
+  if [[ ${1:-} == --json ]]; then
+    status_json "$overall" "$redsocks_state" "$dns_state"
+    return
   fi
 
   printf 'PdaNet proxy: %s\n' "$overall"
@@ -608,7 +627,7 @@ usb_start_impl() {
   nohup "$PDANET_USB_HELPER" \
     --connect "127.0.0.1:$local_port" \
     --tun "$PDANET_USB_IFACE" \
-    >> "$PDANET_USB_LOG_FILE" 2>&1 < /dev/null &
+    >> "$PDANET_USB_LOG_FILE" 2>&1 < /dev/null 9>&- &
   pid=$!
   printf '%s\n' "$pid" > "$PDANET_USB_PID_FILE" || return
 
@@ -637,10 +656,8 @@ usb_start_impl() {
 usb_turn_on() {
   local serial
   serial="$(usb_select_serial "${1:-}")" || return
-  if (( EUID != 0 )); then
-    exec sudo -- env PDANET_ADB_SERIAL="$serial" "$0" usb on
-  fi
-
+  PDANET_ADB_SERIAL="$serial" require_root usb on
+  lock_operation
   [[ -x "$PDANET_USB_HELPER" ]] \
     || die "Missing executable USB helper: $PDANET_USB_HELPER"
   need_cmd adb
@@ -691,6 +708,7 @@ usb_turn_on() {
 
 usb_turn_off() {
   require_root usb off
+  lock_operation
 
   if [[ ! -d "$PDANET_USB_STATE_DIR" ]]; then
     systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
@@ -719,6 +737,32 @@ usb_turn_off() {
   ok "PdaNet USB disabled."
 }
 
+usb_route_active() {
+  ip -4 route show exact 0.0.0.0/1 | grep -qF "dev $PDANET_USB_IFACE"
+}
+
+# Poll without contacting ADB or starting its server. Only emit fixed tokens.
+status_json() {
+  local wifi="$1" tcp="$2" dns="$3" usb_dns mode=null state=disconnected
+  usb_dns="$(systemctl is-active "$USB_DNS_SERVICE" 2>/dev/null || true)"
+  if [[ -d "$PDANET_USB_STATE_DIR" || "$usb_dns" == active ]]; then
+    mode='"usb"'
+    state=error
+    if [[ "$usb_dns" == active ]] && usb_helper_running && usb_route_active; then
+      state=connected
+    fi
+  elif [[ "$wifi" == enabled ]]; then
+    mode='"wifi"'
+    state=connected
+  elif [[ -d "$PDANET_STATE_DIR" || "$tcp" == active || "$dns" == active ]]; then
+    mode='"wifi"'
+    state=error
+  elif [[ -z "$tcp" || -z "$dns" || -z "$usb_dns" ]]; then
+    state=error
+  fi
+  printf '{"state":"%s","mode":%s}\n' "$state" "$mode"
+}
+
 usb_show_status() {
   local serial target local_port pid helper_state iface_state route_state forward_state dns_state
 
@@ -734,8 +778,7 @@ usb_show_status() {
 
   usb_helper_running && helper_state="running"
   ip link show dev "$PDANET_USB_IFACE" >/dev/null 2>&1 && iface_state="present"
-  ip -4 route show exact 0.0.0.0/1 \
-    | grep -q "dev $PDANET_USB_IFACE" && route_state="active"
+  usb_route_active && route_state="active"
   if [[ -n "$serial" && "$local_port" =~ ^[0-9]+$ ]] \
       && adb -s "$serial" forward --list 2>/dev/null \
         | awk -v port="tcp:$local_port" '$2 == port { found = 1 } END { exit !found }'; then
@@ -822,10 +865,11 @@ main() {
     off) turn_off ;;
     restart)
       require_root restart
+      lock_operation
       turn_off
       turn_on
       ;;
-    status) show_status ;;
+    status) show_status "${2:-}" ;;
     test) run_test ;;
     speedtest|speed) run_speedtest ;;
     logs) show_logs "${2:-50}" ;;
@@ -838,4 +882,4 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
