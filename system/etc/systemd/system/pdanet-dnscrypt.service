@@ -5,7 +5,7 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/bin/dnscrypt-proxy -config /etc/dnscrypt-proxy-pdanet.toml -syslog
+ExecStart=dnscrypt-proxy -config /etc/dnscrypt-proxy-pdanet.toml -syslog
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes
