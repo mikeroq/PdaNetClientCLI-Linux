@@ -117,8 +117,12 @@ pdanet repair
 
 - The tray checks the phone link every five seconds. On a working link it
   also sends a small HTTPS HEAD request to `https://example.com` about once
-  a minute. **No internet** means this request failed. Blocking that site can
-  cause a false alarm. Internet failure alone never triggers cleanup.
+  a minute. If the check fails, the tray retries on the next two five-second
+  polls. During startup you may see **Checking internet…** while DNS settles.
+  After three consecutive failures it shows **No internet** and retries about
+  every ten seconds until the first success. Blocking that site can cause a
+  false alarm. Internet failure alone never triggers cleanup. The CLI's
+  `--health` option reports the result of a single check immediately.
 - `pdanet doctor` checks installed commands, permissions, system files,
   service state and NetworkManager availability without elevation. It exits
   nonzero for detected faults. Missing optional auto-connect support and

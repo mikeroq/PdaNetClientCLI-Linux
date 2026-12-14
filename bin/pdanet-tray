@@ -19,6 +19,7 @@ ICONS = {
     "connecting": "network-transmit-symbolic",
     "connected": "network-transmit-receive-symbolic",
     "disconnecting": "network-receive-symbolic",
+    "checking": "network-transmit-symbolic",
     "no-internet": "network-no-route-symbolic",
     "reconnecting": "network-wired-acquiring-symbolic",
     "error": "dialog-error-symbolic",
@@ -28,6 +29,8 @@ ICONS = {
 def status_label(state, mode):
     if state == "connected":
         return f"PdaNet · {MODES[mode]} connected"
+    if state == "checking":
+        return f"PdaNet · {MODES[mode]} · Checking internet…"
     if state == "no-internet":
         return f"PdaNet · {MODES[mode]} · No internet"
     if state in ("connecting", "disconnecting", "reconnecting"):
@@ -72,7 +75,7 @@ def commands(state, mode):
     actions = {"logs": ("usb", "logs") if mode == "usb" else ("logs",)}
     if state == "disconnected":
         actions.update(wifi=("on",), usb=("usb",))
-    if mode and state in ("connected", "no-internet", "reconnecting", "error"):
+    if mode and state in ("connected", "checking", "no-internet", "reconnecting", "error"):
         actions["disconnect"] = ("usb", "off") if mode == "usb" else ("off",)
     if state in ("connected", "no-internet"):
         actions["test"] = ("test",)
@@ -107,6 +110,7 @@ class Tray:
         self.polling = False
         self.generation = 0
         self.next_health = 0
+        self.health_failures = 0
         self.wifi_uuid = None
         self.indicator = Indicator.Indicator.new(
             APP_ID, ICONS["disconnected"], Indicator.IndicatorCategory.APPLICATION_STATUS)
@@ -246,6 +250,37 @@ class Tray:
                      lambda ok, out: self.updated(generation, check, ok, out))
         return True
 
+    def health_state(self, snapshot, checked, profile_changed):
+        state, mode = snapshot
+        same_link = (self.current is not None and self.current[1] == mode
+                     and not (mode == "wifi" and profile_changed))
+        if not same_link or state not in ("connected", "no-internet"):
+            self.health_failures = 0
+            self.next_health = 0
+        if state not in ("connected", "no-internet"):
+            return snapshot
+        if not checked:
+            # A local link poll cannot confirm Internet recovery.
+            if same_link and self.current[0] in ("connected", "no-internet"):
+                return self.current
+            self.next_health = 0
+            return "checking", mode
+        if state == "connected":
+            self.health_failures = 0
+            self.next_health = time.monotonic() + 60
+            return snapshot
+
+        # The proxy can answer before DNS is ready. Retry on the next two
+        # five-second polls before reporting an outage.
+        self.health_failures += 1
+        if self.health_failures < 3:
+            self.next_health = 0
+            if same_link and self.current[0] == "connected":
+                return self.current
+            return "checking", mode
+        self.next_health = time.monotonic() + 10
+        return snapshot
+
     def updated(self, generation, check, success, output):
         self.polling = False
         if generation != self.generation:
@@ -256,23 +291,18 @@ class Tray:
             snapshot = parse_status(data)
         except (ValueError, KeyError, TypeError):
             data, snapshot = {}, ("error", None)
-        self.wifi_uuid = data.get("wifi_uuid") if isinstance(data.get("autoconnect"), bool) else None
+        uuid = data.get("wifi_uuid") if isinstance(data.get("autoconnect"), bool) else None
+        snapshot = self.health_state(snapshot, check, uuid != self.wifi_uuid)
+        self.wifi_uuid = uuid
         self.auto.set_state(GLib.Variant.new_boolean(data.get("autoconnect") is True))
         state, mode = snapshot
-        if state not in ("connected", "no-internet"):
-            self.next_health = 0
-        elif check:
-            self.next_health = time.monotonic() + 60
-        elif self.current == ("no-internet", mode):
-            snapshot = self.current
-            state = "no-internet"
-        if snapshot != self.current and (self.current or state == "error"):
+        if snapshot != self.current and state != "checking" and (self.current or state == "error"):
             if state == "error" and mode == "wifi":
                 self.notify("Wi-Fi proxy unavailable. Rejoin the phone network or choose Disconnect.")
             elif state == "error":
                 self.notify("Check PdaNet status and logs." if success else output)
             elif state == "no-internet":
-                self.notify("Phone connected. Internet check failed.")
+                self.notify("Phone connected. Three internet checks failed.")
             elif state == "reconnecting":
                 self.notify("Phone link lost. Waiting for it to return…")
             elif state == "connected":
