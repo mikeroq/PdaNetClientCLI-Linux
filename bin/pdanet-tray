@@ -22,6 +22,23 @@ ICONS = {
 }
 
 
+def status_label(state, mode):
+    if state == "connected":
+        return f"PdaNet · {MODES[mode]} connected"
+    if state in ("connecting", "disconnecting"):
+        return f"PdaNet · {state.title()} {MODES[mode]}…"
+    if state == "error" and mode:
+        return f"PdaNet · {MODES[mode]} unavailable"
+    return "PdaNet · " + state.title()
+
+
+def menu_item(key, label, icon):
+    item = Gio.MenuItem.new(label, "indicator." + key)
+    if icon:
+        item.set_icon(Gio.ThemedIcon.new(icon))
+    return item
+
+
 def desktop_entry():
     path = str(EXECUTABLE).replace("%", "%%")
     for char in '\\"$`':
@@ -91,45 +108,74 @@ class Tray:
         self.actions = Gio.SimpleActionGroup()
         self.panel_menu = Gtk.Menu()
         self.panel_menu.insert_action_group("indicator", self.actions)
-        self.panel_rows = {}
-
-        def add(action, label):
-            key = action.get_name()
-            name = "indicator." + key
-            self.actions.add_action(action)
-            self.menu.append(label, name)
-            row = Gtk.CheckMenuItem if key == "login" else Gtk.MenuItem
-            self.panel_rows[key] = row(label=label, action_name=name)
-            self.panel_menu.append(self.panel_rows[key])
-
+        panel_icons = {}
         self.displayed = None
         self.items = {}
-        for key, label in (("status", "Checking…"), ("mode", "Mode —"),
-                           ("wifi", "Connect Wi-Fi"), ("usb", "Connect USB"),
-                           ("disconnect", "Disconnect"), ("test", "Test connection"),
-                           ("logs", "View logs")):
-            action = Gio.SimpleAction.new(key, None)
-            action.set_enabled(False)
-            if key not in ("status", "mode"):
+
+        def section():
+            group = Gio.Menu()
+            if self.menu.get_n_items():
+                self.panel_menu.append(Gtk.SeparatorMenuItem())
+            self.menu.append_section(None, group)
+            return group
+
+        def add(group, action, label, icon=None):
+            key = action.get_name()
+            self.actions.add_action(action)
+            group.append_item(menu_item(key, label, icon))
+            row_type = Gtk.CheckMenuItem if key == "login" else Gtk.MenuItem
+            row = row_type(label=label, action_name="indicator." + key)
+            self.panel_menu.append(row)
+            if icon:
+                panel_icons[row] = icon
+            return row
+
+        self.header = section()
+        status = Gio.SimpleAction.new("status", None)
+        status.set_enabled(False)
+        self.status_row = add(self.header, status, "PdaNet · Checking…", ICONS["disconnected"])
+
+        def commands_section(*entries):
+            group = section()
+            for key, label, icon in entries:
+                action = Gio.SimpleAction.new(key, None)
+                action.set_enabled(False)
                 action.connect("activate", lambda node, _: self.start(node.get_name()))
                 self.items[key] = action
-            add(action, label)
+                add(group, action, label, icon)
 
+        commands_section(
+            ("wifi", "Connect via Wi-Fi", "network-wireless-symbolic"),
+            ("usb", "Connect via USB", "drive-harddisk-usb-symbolic"),
+            ("disconnect", "Disconnect", "network-offline-symbolic"),
+        )
+        commands_section(
+            ("test", "Test connection", "system-search-symbolic"),
+            ("logs", "View logs", "text-x-generic-symbolic"),
+        )
+
+        preferences = section()
         login = Gio.SimpleAction.new_stateful(
             "login", None, GLib.Variant.new_boolean(AUTOSTART.is_file()))
         login.connect("activate", self.toggle_login)
-        add(login, "Start at login")
+        add(preferences, login, "Start at login")
         quit_action = Gio.SimpleAction.new("quit", None)
         quit_action.connect("activate", lambda *_: app.quit())
-        add(quit_action, "Quit")
+        add(preferences, quit_action, "Quit tray", "application-exit-symbolic")
         self.panel_menu.show_all()
+        self.panel_status = None
         if hasattr(self.indicator, "set_actions"):
             # Xfce 4.20 reads com.canonical.dbusmenu at the indicator's SNI
             # path. Export the same actions there alongside GLib's GIO menu.
             if DbusmenuGtk3 is not None:
                 path = "/org/ayatana/appindicator/" + APP_ID.replace(".", "_")
                 self.panel_server = Dbusmenu.Server.new(path)
-                self.panel_server.set_root(DbusmenuGtk3.gtk_parse_menu_structure(self.panel_menu))
+                root = DbusmenuGtk3.gtk_parse_menu_structure(self.panel_menu)
+                for row, icon in panel_icons.items():
+                    node = DbusmenuGtk3.gtk_parse_get_cached_item(row)
+                    node.property_set("icon-name", icon)
+                self.panel_status = DbusmenuGtk3.gtk_parse_get_cached_item(self.status_row)
+                self.panel_server.set_root(root)
             self.indicator.set_menu(self.menu)
             self.indicator.set_actions(self.actions)
             self.set_icon = self.indicator.set_icon
@@ -160,18 +206,18 @@ class Tray:
         action.set_state(GLib.Variant.new_boolean(enabled))
 
     def render(self, state, mode):
-        if self.displayed != (state, mode):
-            label = state.title()
-            if (state, mode) == ("error", "wifi") and self.current == (state, mode):
-                label = "Wi-Fi proxy unavailable"
-            self.set_icon(ICONS[state], label)
-            self.panel_rows["status"].set_label(label)
-            self.panel_rows["mode"].set_label("Mode: " + MODES[mode])
-            self.menu.remove(1)
-            self.menu.remove(0)
-            self.menu.prepend("Mode: " + MODES[mode], "indicator.mode")
-            self.menu.prepend(label, "indicator.status")
-            self.displayed = state, mode
+        label = status_label(state, mode)
+        if state == "error" and self.current != (state, mode):
+            label = "PdaNet · Action failed"
+        if self.displayed != label:
+            icon = ICONS[state]
+            self.set_icon(icon, label)
+            self.status_row.set_label(label)
+            if self.panel_status is not None:
+                self.panel_status.property_set("icon-name", icon)
+            self.header.remove(0)
+            self.header.append_item(menu_item("status", label, icon))
+            self.displayed = label
         enabled = commands(*self.current) if not self.busy else {}
         for key, item in self.items.items():
             item.set_enabled(key in enabled)

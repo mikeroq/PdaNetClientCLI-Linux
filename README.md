@@ -103,8 +103,10 @@ can host it. GNOME may need an AppIndicator extension. Use a desktop session
 with D-Bus, a PolicyKit authentication agent and a notification service.
 Only one instance runs per session. The tray refuses to run as root.
 
-- Join the phone's Wi-Fi Direct network before choosing **Connect Wi-Fi**.
-  For **Connect USB**, enable USB debugging and USB Tether on the phone and
+![PdaNet tray menu with Wi-Fi connected in the Greybird dark theme](docs/tray.png)
+
+- Join the phone's Wi-Fi Direct network before choosing **Connect via Wi-Fi**.
+  For **Connect via USB**, enable USB debugging and USB Tether on the phone and
   authorize ADB. With multiple devices, select one in the CLI as described below.
 - The indicator shows the connection mode and changes icon while connecting,
   connected, disconnecting, disconnected or in error. Disconnect before
@@ -114,7 +116,7 @@ Only one instance runs per session. The tray refuses to run as root.
   connection. **View logs** displays the USB helper log in USB mode and the
   service journal otherwise. Journal access depends on your user permissions.
 - **Start at login** adds or removes a per-user XDG autostart entry. It starts
-  only the indicator. **Quit** leaves tethering active.
+  only the indicator. **Quit tray** leaves tethering active.
 - Every five seconds the tray reads `pdanet status --json`, including changes
   made from a terminal. The result is one object such as
   `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`

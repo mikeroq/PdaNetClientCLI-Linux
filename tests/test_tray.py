@@ -34,6 +34,13 @@ class TrayTests(unittest.TestCase):
         self.tray.refresh()
         self.complete(("status", "--json"), data)
 
+    def test_status_header(self):
+        self.assertEqual(tray.status_label("disconnected", None), "PdaNet · Disconnected")
+        self.assertEqual(tray.status_label("connected", "wifi"), "PdaNet · Wi-Fi connected")
+        self.assertEqual(tray.status_label("connecting", "usb"), "PdaNet · Connecting USB…")
+        self.assertEqual(tray.status_label("error", "wifi"), "PdaNet · Wi-Fi unavailable")
+        self.assertIn("USB", tray.status_label("disconnecting", "usb"))
+
     def test_transitions_and_exclusion(self):
         self.poll('{"state":"disconnected","mode":null}')
         self.tray.notify.assert_not_called()
