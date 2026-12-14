@@ -28,13 +28,14 @@ operation_locked=0
 lock_operation() {
   (( operation_locked == 0 )) || return 0
   exec 9>>/run/pdanet.lock
-  flock -n 9 || die "Another PdaNet operation is in progress."
+  if [[ ${operation:-} == maintain:watch ]]; then
+    flock -n 9 || exit 0
+  else
+    # A monitor probe may already be running when the user clicks Disconnect.
+    flock -w 5 9 || die "Another PdaNet operation is in progress."
+  fi
   [[ -f /usr/local/libexec/pdanet/pdanet-network ]] || die "PdaNet has been removed."
   operation_locked=1
-}
-
-default_iface() {
-  ip -4 route show default | awk 'NR == 1 { print $5 }'
 }
 
 selected_iface() {
@@ -66,7 +67,7 @@ stop_services() {
 }
 
 clear_state() {
-  rm -f -- "$PDANET_IFACE_FILE"
+  rm -f -- "$PDANET_IFACE_FILE" "$PROFILE_FILE" "$PDANET_STATE_DIR/lost"
   rmdir -- "$PDANET_STATE_DIR" 2>/dev/null || true
 }
 
@@ -81,8 +82,15 @@ rollback_on_failure() {
   logger -t pdanet-cli "activation failed on ${iface}; rolled back" || true
 }
 
+apply_wifi_dns() {
+  local iface="$1"
+  resolvectl dns "$iface" "127.0.0.1:${PDANET_DNS_PORT}" &&
+    resolvectl domain "$iface" '~.' &&
+    resolvectl default-route "$iface" yes
+}
+
 turn_on() {
-  local iface
+  local iface uuid
 
   lock_operation
 
@@ -113,12 +121,15 @@ turn_on() {
   need_cmd systemctl
   need_cmd timeout
   [[ -r "$PDANET_NFT_FILE" ]] || die "Missing nftables rules: $PDANET_NFT_FILE"
-  proxy_reachable || die "Proxy is unreachable at ${PDANET_PROXY_HOST}:${PDANET_PROXY_PORT}."
+  wifi_reachable "$iface" || die "Proxy is unreachable at ${PDANET_PROXY_HOST}:${PDANET_PROXY_PORT}."
+  uuid="$(wifi_uuid "$iface")"
+  [[ -z ${1:-} || $1 == "$uuid" ]] || die "Active profile changed before activation."
   ok "PdaNet proxy is reachable."
 
   mkdir -p -- "$PDANET_STATE_DIR"
   printf '%s\n' "$iface" > "$PDANET_IFACE_FILE"
 
+  printf '%s\n' "$uuid" > "$PROFILE_FILE"
   step 2 5 "Starting transparent TCP and encrypted DNS services..."
   if ! systemctl start "$REDSOCKS_SERVICE" "$DNS_SERVICE"; then
     rollback_on_failure "$iface"
@@ -139,9 +150,7 @@ turn_on() {
   ok "Transparent routing rules are active."
 
   step 4 5 "Pointing system DNS at the local encrypted resolver..."
-  if ! resolvectl dns "$iface" "127.0.0.1:${PDANET_DNS_PORT}" \
-    || ! resolvectl domain "$iface" '~.' \
-    || ! resolvectl default-route "$iface" yes; then
+  if ! apply_wifi_dns "$iface"; then
     rollback_on_failure "$iface"
     die "Could not route system DNS through the local resolver."
   fi
@@ -154,12 +163,16 @@ turn_on() {
     die "Transparent DNS verification failed."
   fi
 
+  if ! systemctl start "$WATCH_TIMER"; then
+    rollback_on_failure "$iface"
+    die "Could not start connection monitoring."
+  fi
   logger -t pdanet-cli "enabled on ${iface} via ${PDANET_PROXY_HOST}:${PDANET_PROXY_PORT}" || true
   ok "PdaNet proxy enabled. TCP and DNS are transparent; external QUIC is disabled."
 }
 
 turn_off() {
-  local iface
+  local iface uuid current
 
   lock_operation
   if [[ -d "$PDANET_USB_STATE_DIR" ]]; then
@@ -172,7 +185,14 @@ turn_off() {
   printf 'Disabling PdaNet proxy\n'
   step 1 3 "Restoring normal system DNS..."
   if [[ "$iface" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$ ]]; then
-    resolvectl revert "$iface" 2>/dev/null || true
+    uuid="$(saved_value "$PROFILE_FILE")"
+    current="$(wifi_uuid "$iface")"
+    if [[ -z $uuid || -z $current || $current == "$uuid" ]]; then
+      if [[ $operation != disconnect:repair ]] ||
+          resolvectl dns "$iface" 2>/dev/null | grep -Fwq "127.0.0.1:${PDANET_DNS_PORT}"; then
+        resolvectl revert "$iface" 2>/dev/null || true
+      fi
+    fi
   fi
   resolvectl flush-caches 2>/dev/null || true
   ok "DNS settings restored."
@@ -184,16 +204,21 @@ turn_off() {
   step 3 3 "Stopping proxy services..."
   stop_services
   clear_state
+  systemctl stop "$WATCH_TIMER"
   logger -t pdanet-cli "disabled${iface:+ on ${iface}}" || true
   ok "PdaNet proxy disabled."
 }
 
 usb_remove_routes() {
   local route
-
-  for route in "${PDANET_USB_ROUTES[@]}"; do
-    ip -4 route del "$route" dev "$PDANET_USB_IFACE" 2>/dev/null || true
-  done
+  # A nonpersistent TUN disappears with its helper. Never modify an unrelated
+  # interface that reused the name after an unplug or crash.
+  if usb_helper_running; then
+    resolvectl revert "$PDANET_USB_IFACE" 2>/dev/null || true
+    for route in "${PDANET_USB_ROUTES[@]}"; do
+      ip -4 route del "$route" dev "$PDANET_USB_IFACE" metric 5 2>/dev/null || true
+    done
+  fi
   for route in "${PDANET_USB_IPV6_BLOCK_ROUTES[@]}"; do
     grep -Fxq "$route" "$PDANET_USB_STATE_DIR/ipv6-routes" 2>/dev/null || continue
     ip -6 route del unreachable "$route" metric 5 2>/dev/null || true
@@ -217,10 +242,10 @@ usb_stop_helper() {
 usb_remove_forward() {
   local serial local_port
 
-  serial="$(usb_saved_value "$PDANET_USB_SERIAL_FILE")"
-  local_port="$(usb_saved_value "$PDANET_USB_PORT_FILE")"
+  serial="$(saved_value "$PDANET_USB_SERIAL_FILE")"
+  local_port="$(saved_value "$PDANET_USB_PORT_FILE")"
   if [[ "$serial" =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ && "$local_port" =~ ^[1-9][0-9]{0,4}$ ]]; then
-    ADB_UID="$(usb_saved_value "$USB_OWNER_FILE")" adb -s "$serial" forward --remove "tcp:$local_port" 2>/dev/null || true
+    ADB_UID="$(saved_value "$USB_OWNER_FILE")" adb -s "$serial" forward --remove "tcp:$local_port" 2>/dev/null || true
   fi
 }
 
@@ -232,6 +257,7 @@ usb_clear_state() {
   fi
   rm -f -- \
     "$PDANET_USB_STATE_DIR/ipv6-routes" \
+    "$PDANET_USB_STATE_DIR/lost" \
     "$USB_OWNER_FILE" \
     "$PDANET_USB_SERIAL_FILE" \
     "$PDANET_USB_PORT_FILE" \
@@ -243,12 +269,10 @@ usb_clear_state() {
 usb_cleanup() {
   systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
   [[ -d "$PDANET_USB_STATE_DIR" ]] || return 0
-  resolvectl revert "$PDANET_USB_IFACE" 2>/dev/null || true
   resolvectl flush-caches 2>/dev/null || true
   usb_remove_routes
   usb_stop_helper
   usb_remove_forward
-  ip link del "$PDANET_USB_IFACE" 2>/dev/null || true
   usb_clear_state
 }
 
@@ -318,6 +342,7 @@ usb_start_impl() {
   resolvectl default-route "$PDANET_USB_IFACE" yes || return
   resolvectl flush-caches || true
   timeout 15 resolvectl query example.com >/dev/null || return
+  systemctl start "$WATCH_TIMER" || return
 }
 
 usb_turn_on() {
@@ -387,7 +412,6 @@ usb_turn_off() {
 
   printf 'Disabling PdaNet USB\n'
   step 1 3 "Restoring DNS and stopping the encrypted resolver..."
-  resolvectl revert "$PDANET_USB_IFACE" 2>/dev/null || true
   resolvectl flush-caches 2>/dev/null || true
   systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
   usb_remove_routes
@@ -395,12 +419,12 @@ usb_turn_off() {
 
   step 2 3 "Stopping the TUN helper..."
   usb_stop_helper
-  ip link del "$PDANET_USB_IFACE" 2>/dev/null || true
   ok "USB helper stopped."
 
   step 3 3 "Removing the owned ADB forward..."
   usb_remove_forward
   usb_clear_state
+  systemctl stop "$WATCH_TIMER"
   logger -t pdanet-cli "USB disabled" || true
   ok "PdaNet USB disabled."
 }
@@ -412,18 +436,129 @@ adb() {
   [[ $ADB_UID =~ ^[1-9][0-9]{0,9}$ ]] || return 1
   IFS=: read -r name passwd uid gid gecos home shell < <(getent passwd "$ADB_UID") || return 1
   [[ $uid == "$ADB_UID" && $gid =~ ^[0-9]+$ ]] || return 1
-  HOME="$home" setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+  HOME="$home" timeout 8 setpriv --reuid="$uid" --regid="$gid" --clear-groups \
     --no-new-privs adb "$@" 9>&-
+}
+
+configure_profile() {
+  local choice="$1" uuid="$2" entry
+  lock_operation
+  if [[ $choice == on ]]; then
+    [[ $(wifi_uuid "$(default_iface)") == "$uuid" ]] || die "Wi-Fi profile changed. Try again."
+    profile_trusted "$uuid" && return 0
+  fi
+  # Only fixed-format NetworkManager UUIDs enter this root-owned file.
+  temp="$(mktemp /etc/.pdanet-autoconnect.XXXXXX)"
+  trap 'rm -f -- "$temp"' EXIT
+  if [[ -f $TRUSTED_PROFILES ]]; then
+    while read -r entry; do
+      if [[ $entry != "$uuid" ]]; then printf '%s\n' "$entry" >> "$temp"; fi
+    done < "$TRUSTED_PROFILES"
+  fi
+  if [[ $choice == on ]]; then printf '%s\n' "$uuid" >> "$temp"; fi
+  chmod 0644 "$temp"
+  mv -fT -- "$temp" "$TRUSTED_PROFILES"
+  trap - EXIT
+  ok "Auto-connect $choice for $uuid."
+}
+
+auto_connect() {
+  local uuid="$1" iface
+  lock_operation
+  profile_trusted "$uuid" || return 0
+  [[ ! -d $PDANET_USB_STATE_DIR ]] || return 0
+  iface="$(selected_iface)"
+  [[ $(wifi_uuid "$iface") == "$uuid" ]] || return 0
+  if [[ -d $PDANET_STATE_DIR ]]; then
+    if [[ $(saved_iface) == "$iface" && $(saved_value "$PROFILE_FILE") == "$uuid" ]] && services_active; then
+      # NetworkManager can reset per-link DNS during a fast reassociation.
+      if wifi_reachable "$iface"; then
+        apply_wifi_dns "$iface"
+        rm -f -- "$PDANET_STATE_DIR/lost"
+      fi
+      return
+    fi
+    turn_off
+  fi
+  turn_on "$uuid"
+}
+
+watch_link() {
+  local iface profile current state_dir now unused lost healthy=0
+  lock_operation
+  if [[ -d $PDANET_USB_STATE_DIR ]]; then
+    state_dir="$PDANET_USB_STATE_DIR"
+    if usb_helper_running && usb_route_active; then healthy=1; fi
+  elif [[ -d $PDANET_STATE_DIR ]]; then
+    state_dir="$PDANET_STATE_DIR"
+    iface="$(saved_iface)"
+    profile="$(saved_value "$PROFILE_FILE")"
+    current="$(wifi_uuid "$iface")"
+    if [[ -n $profile && -n $current && $current != "$profile" ]]; then
+      # Never keep redirecting traffic on a different Wi-Fi profile.
+      turn_off
+      return
+    fi
+    if [[ -n $iface && ( -z $profile || $current == "$profile" ) ]] && wifi_reachable "$iface"; then
+      if [[ -z $profile && -n $current ]]; then printf '%s\n' "$current" > "$PROFILE_FILE"; fi
+      if [[ -f $state_dir/lost ]]; then apply_wifi_dns "$iface"; fi
+      healthy=1
+    fi
+  else
+    systemctl stop "$WATCH_TIMER"
+    return
+  fi
+
+  if (( healthy )); then
+    if [[ -f $state_dir/lost ]]; then rm -f -- "$state_dir/lost"; fi
+    return
+  fi
+  # Measure elapsed time independently of clock changes. Never sleep with
+  # the operation lock held or use public Internet reachability as a trigger.
+  read -r now unused < /proc/uptime
+  now="${now%%.*}"
+  lost="$(saved_value "$state_dir/lost")"
+  if [[ ! $lost =~ ^[0-9]{1,12}$ ]]; then
+    printf '%s\n' "$now" > "$state_dir/lost"
+  elif (( now - lost >= 15 )); then
+    logger -t pdanet-cli "Phone link lost; automatically disconnecting" || true
+    if [[ $state_dir == "$PDANET_USB_STATE_DIR" ]]; then usb_turn_off; else turn_off; fi
+  fi
+}
+
+repair() {
+  lock_operation
+  need_cmd nft
+  need_cmd systemctl
+  need_cmd resolvectl
+  if usb_helper_running && usb_route_active && systemctl is-active --quiet "$USB_DNS_SERVICE"; then
+    die "USB is connected. Use 'pdanet usb off' to disconnect."
+  fi
+  if [[ -n "$(saved_iface)" ]] && services_active && wifi_reachable "$(saved_iface)"; then
+    die "Wi-Fi is connected. Use 'pdanet off' to disconnect."
+  fi
+  turn_off
+  if [[ -d $PDANET_STATE_DIR || -d $PDANET_USB_STATE_DIR ]] ||
+      nft list table inet pdanet >/dev/null 2>&1 ||
+      systemctl is-active --quiet "$REDSOCKS_SERVICE" "$DNS_SERVICE" "$USB_DNS_SERVICE"; then
+    die "Cleanup incomplete. Review 'pdanet doctor' and service logs."
+  fi
+  ok "Stale PdaNet state cleared."
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   (( EUID == 0 )) || exit 1
-  case "$1:$2" in
+  operation="$1:$2"
+  case "$operation" in
     connect:wifi) turn_on ;;
     connect:restart) turn_off; turn_on ;;
     connect:usb) usb_turn_on "$3" ;;
     disconnect:all) turn_off ;;
     disconnect:usb) usb_turn_off ;;
+    disconnect:repair) repair ;;
+    configure:on|configure:off) configure_profile "$2" "$3" ;;
+    maintain:watch) watch_link ;;
+    maintain:auto) auto_connect "$3" ;;
     *) exit 2 ;;
   esac
 fi

@@ -13,6 +13,7 @@ cat > "$sandbox/stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$0 $*" >> "$TRACE"
 if [[ $1 == is-active ]]; then
+  if [[ $2 == --quiet ]]; then exit 3; fi
   if [[ $2 == pdanet-usb-* ]]; then echo inactive; exit; fi
   echo "${SERVICE_STATE:-inactive}"
 fi
@@ -28,14 +29,23 @@ echo "$0 $*" >> "$TRACE"
 STUB
 cat > "$sandbox/stubs/ip" <<'STUB'
 #!/usr/bin/env bash
+if [[ "$*" == "-4 route show default" ]]; then echo "default via 1.2.3.4 dev wlan0"; exit; fi
 echo "192.168.49.1 dev ${ROUTE_DEV:-wlan0} ${LINK_STATE:-}"
 STUB
 cat > "$sandbox/stubs/timeout" <<'STUB'
 #!/usr/bin/env bash
 [[ $1 == 2 && ${PHONE_DOWN:-0} == 0 ]]
 STUB
+cat > "$sandbox/stubs/nmcli" <<'STUB'
+#!/usr/bin/env bash
+echo '11111111-1111-1111-1111-111111111111:802-11-wireless:wlan0'
+STUB
+cat > "$sandbox/stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+[[ ${NO_INTERNET:-0} == 0 ]]
+STUB
 chmod +x "$sandbox"/stubs/*
-for tool in pkexec resolvectl logger nft curl dnscrypt-proxy redsocks ss; do
+for tool in pkexec resolvectl logger nft dnscrypt-proxy redsocks ss; do
   ln -s log "$sandbox/stubs/$tool"
 done
 cli="$sandbox/bin/pdanet"
@@ -51,6 +61,11 @@ for scenario in PHONE_DOWN=1 ROUTE_DEV=eth0 LINK_STATE=linkdown; do
 done
 [[ $(PHONE_DOWN=1 bash "$cli" status) == *"Phone proxy:  unreachable"* ]]
 [[ $(bash "$cli" status --json) == '{"state":"connected","mode":"wifi"}' ]]
+[[ $(NO_INTERNET=1 bash "$cli" status --json --health) == *'"state":"no-internet"'* ]]
+[[ $(bash "$cli" status --json --health) == *'"state":"connected"'* ]]
+touch "$sandbox/run/pdanet-tproxy/lost"
+[[ $(bash "$cli" status --json) == '{"state":"reconnecting","mode":"wifi"}' ]]
+unlink "$sandbox/run/pdanet-tproxy/lost"
 unset SERVICE_STATE
 unlink "$sandbox/run/pdanet-tproxy/interface"
 rmdir "$sandbox/run/pdanet-tproxy"
@@ -63,10 +78,10 @@ mkdir "$sandbox/run/pdanet-usb"
   [[ $(main status --json) == '{"state":"connected","mode":"usb"}' ]]
 )
 if (( EUID != 0 )); then
-  for cmd in on off restart usb 'usb off'; do
+  for cmd in on off restart usb 'usb off' repair 'autoconnect on'; do
     bin/pdanet $cmd
   done
-  for args in 'connect wifi' 'connect usb phone' 'connect restart' 'disconnect all' 'disconnect usb'; do
+  for args in 'connect wifi' 'connect usb phone' 'connect restart' 'disconnect all' 'disconnect usb' 'disconnect repair' 'configure on 11111111-1111-1111-1111-111111111111'; do
     grep -Fx "$sandbox/stubs/pkexec /usr/local/libexec/pdanet-privileged $args" "$TRACE"
   done
   if ./install.sh --skip-system --passwordless 2>/dev/null; then exit 1; fi

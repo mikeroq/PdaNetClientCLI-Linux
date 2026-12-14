@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 
 APP_ID = "org.pdanet.Tray"
 EXECUTABLE = Path(__file__).resolve()
@@ -18,6 +19,9 @@ ICONS = {
     "connecting": "network-transmit-symbolic",
     "connected": "network-transmit-receive-symbolic",
     "disconnecting": "network-receive-symbolic",
+    "checking": "network-transmit-symbolic",
+    "no-internet": "network-no-route-symbolic",
+    "reconnecting": "network-wired-acquiring-symbolic",
     "error": "dialog-error-symbolic",
 }
 
@@ -25,7 +29,11 @@ ICONS = {
 def status_label(state, mode):
     if state == "connected":
         return f"PdaNet · {MODES[mode]} connected"
-    if state in ("connecting", "disconnecting"):
+    if state == "checking":
+        return f"PdaNet · {MODES[mode]} · Checking internet…"
+    if state == "no-internet":
+        return f"PdaNet · {MODES[mode]} · No internet"
+    if state in ("connecting", "disconnecting", "reconnecting"):
         return f"PdaNet · {state.title()} {MODES[mode]}…"
     if state == "error" and mode:
         return f"PdaNet · {MODES[mode]} unavailable"
@@ -54,10 +62,9 @@ Terminal=false
 """
 
 
-def parse_status(output):
-    data = json.loads(output)
+def parse_status(data):
     state, mode = data["state"], data["mode"]
-    if (state == "connected" and mode in ("wifi", "usb")
+    if (state in ("connected", "no-internet", "reconnecting") and mode in ("wifi", "usb")
             or state == "disconnected" and mode is None
             or state == "error" and mode in MODES):
         return state, mode
@@ -68,9 +75,9 @@ def commands(state, mode):
     actions = {"logs": ("usb", "logs") if mode == "usb" else ("logs",)}
     if state == "disconnected":
         actions.update(wifi=("on",), usb=("usb",))
-    if mode and state in ("connected", "error"):
+    if mode and state in ("connected", "checking", "no-internet", "reconnecting", "error"):
         actions["disconnect"] = ("usb", "off") if mode == "usb" else ("off",)
-    if state == "connected":
+    if state in ("connected", "no-internet"):
         actions["test"] = ("test",)
     return actions
 
@@ -80,7 +87,7 @@ def run_cli(args):
         result = subprocess.run(
             [str(CLI), *args], stdin=subprocess.DEVNULL, capture_output=True,
             text=True, errors="replace",
-            timeout=10 if args[0] == "status" else None,
+            timeout=15 if args[0] == "status" else None,
         )
         if result.returncode:
             return False, result.stderr.strip() or result.stdout.strip() or "Command failed"
@@ -102,6 +109,9 @@ class Tray:
         self.busy = False
         self.polling = False
         self.generation = 0
+        self.next_health = 0
+        self.health_failures = 0
+        self.wifi_uuid = None
         self.indicator = Indicator.Indicator.new(
             APP_ID, ICONS["disconnected"], Indicator.IndicatorCategory.APPLICATION_STATUS)
         self.menu = Gio.Menu()
@@ -123,7 +133,7 @@ class Tray:
             key = action.get_name()
             self.actions.add_action(action)
             group.append_item(menu_item(key, label, icon))
-            row_type = Gtk.CheckMenuItem if key == "login" else Gtk.MenuItem
+            row_type = Gtk.CheckMenuItem if key in ("login", "auto") else Gtk.MenuItem
             row = row_type(label=label, action_name="indicator." + key)
             self.panel_menu.append(row)
             if icon:
@@ -155,6 +165,11 @@ class Tray:
         )
 
         preferences = section()
+        self.auto = Gio.SimpleAction.new_stateful(
+            "auto", None, GLib.Variant.new_boolean(False))
+        self.auto.set_enabled(False)
+        self.auto.connect("activate", lambda *_: self.start("auto"))
+        add(preferences, self.auto, "Auto-connect this Wi-Fi")
         login = Gio.SimpleAction.new_stateful(
             "login", None, GLib.Variant.new_boolean(AUTOSTART.is_file()))
         login.connect("activate", self.toggle_login)
@@ -218,6 +233,7 @@ class Tray:
             self.header.remove(0)
             self.header.append_item(menu_item("status", label, icon))
             self.displayed = label
+        self.auto.set_enabled(bool(self.wifi_uuid) and not self.busy)
         enabled = commands(*self.current) if not self.busy else {}
         for key, item in self.items.items():
             item.set_enabled(key in enabled)
@@ -229,27 +245,70 @@ class Tray:
         if not self.busy and not self.polling:
             self.polling = True
             generation = self.generation
-            dispatch(("status", "--json"),
-                     lambda ok, out: self.updated(generation, ok, out))
+            check = time.monotonic() >= self.next_health
+            dispatch(("status", "--json", "--health" if check else "--details"),
+                     lambda ok, out: self.updated(generation, check, ok, out))
         return True
 
-    def updated(self, generation, success, output):
+    def health_state(self, snapshot, checked, profile_changed):
+        state, mode = snapshot
+        same_link = (self.current is not None and self.current[1] == mode
+                     and not (mode == "wifi" and profile_changed))
+        if not same_link or state not in ("connected", "no-internet"):
+            self.health_failures = 0
+            self.next_health = 0
+        if state not in ("connected", "no-internet"):
+            return snapshot
+        if not checked:
+            # A local link poll cannot confirm Internet recovery.
+            if same_link and self.current[0] in ("connected", "no-internet"):
+                return self.current
+            self.next_health = 0
+            return "checking", mode
+        if state == "connected":
+            self.health_failures = 0
+            self.next_health = time.monotonic() + 60
+            return snapshot
+
+        # The proxy can answer before DNS is ready. Retry on the next two
+        # five-second polls before reporting an outage.
+        self.health_failures += 1
+        if self.health_failures < 3:
+            self.next_health = 0
+            if same_link and self.current[0] == "connected":
+                return self.current
+            return "checking", mode
+        self.next_health = time.monotonic() + 10
+        return snapshot
+
+    def updated(self, generation, check, success, output):
         self.polling = False
         if generation != self.generation:
             self.refresh()
             return
         try:
-            snapshot = parse_status(output) if success else ("error", None)
+            data = json.loads(output) if success else {}
+            snapshot = parse_status(data)
         except (ValueError, KeyError, TypeError):
-            snapshot = ("error", None)
+            data, snapshot = {}, ("error", None)
+        uuid = data.get("wifi_uuid") if isinstance(data.get("autoconnect"), bool) else None
+        snapshot = self.health_state(snapshot, check, uuid != self.wifi_uuid)
+        self.wifi_uuid = uuid
+        self.auto.set_state(GLib.Variant.new_boolean(data.get("autoconnect") is True))
         state, mode = snapshot
-        if snapshot != self.current and (self.current or state == "error"):
+        if snapshot != self.current and state != "checking" and (self.current or state == "error"):
             if state == "error" and mode == "wifi":
                 self.notify("Wi-Fi proxy unavailable. Rejoin the phone network or choose Disconnect.")
             elif state == "error":
                 self.notify("Check PdaNet status and logs." if success else output)
+            elif state == "no-internet":
+                self.notify("Phone connected. Three internet checks failed.")
+            elif state == "reconnecting":
+                self.notify("Phone link lost. Waiting for it to return…")
             elif state == "connected":
                 self.notify("Connected via " + MODES[mode])
+            elif self.current[0] == "reconnecting":
+                self.notify("Phone link lost. PdaNet disconnected automatically.")
             elif self.current[1]:
                 self.notify("Disconnected")
         self.current = snapshot
@@ -258,7 +317,11 @@ class Tray:
     def start(self, action):
         if self.busy or not self.current:
             return
-        args = commands(*self.current).get(action)
+        if action == "auto" and self.wifi_uuid:
+            choice = "off" if self.auto.get_state().get_boolean() else "on"
+            args = ("autoconnect", choice, self.wifi_uuid)
+        else:
+            args = commands(*self.current).get(action)
         if not args:
             return
         # Discard any status sample taken before this command started.
@@ -280,6 +343,8 @@ class Tray:
         elif action == "test":
             self.notify("Connection test passed")
         self.busy = False
+        if action == "test":
+            self.next_health = 0
         if not success:
             self.render("error", self.current[1])
         else:

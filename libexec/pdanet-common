@@ -57,7 +57,7 @@ saved_iface() {
   fi
 }
 
-usb_saved_value() {
+saved_value() {
   local file="$1"
   if [[ -r "$file" ]]; then
     head -n 1 "$file"
@@ -65,7 +65,7 @@ usb_saved_value() {
 }
 
 usb_helper_pid() {
-  usb_saved_value "$PDANET_USB_PID_FILE"
+  saved_value "$PDANET_USB_PID_FILE"
 }
 
 usb_helper_running() {
@@ -91,4 +91,40 @@ usb_remote_target() {
     return
   fi
   die "PdaNet USB is not listening. Enable USB Tether in the phone app first."
+}
+
+wifi_reachable() {
+  # A saved interface and active services can outlive the phone's hotspot.
+  local iface="$1" route
+  route="$(ip -4 route get "$PDANET_PROXY_HOST" 2>/dev/null)" || return 1
+  [[ " $route " == *" dev $iface "* && "$route" != *linkdown* ]] || return 1
+  proxy_reachable 2 >/dev/null 2>&1
+}
+
+usb_route_active() {
+  ip -4 route show exact 0.0.0.0/1 | grep -qF "dev $PDANET_USB_IFACE"
+}
+
+default_iface() {
+  ip -4 route show default | awk 'NR == 1 { print $5 }'
+}
+
+readonly TRUSTED_PROFILES=/etc/pdanet-autoconnect
+readonly WATCH_TIMER=pdanet-watch.timer
+readonly PROFILE_FILE="$PDANET_STATE_DIR/uuid"
+
+wifi_uuid() {
+  local iface="$1" uuid type device
+  command -v nmcli >/dev/null || return 0
+  while IFS=: read -r uuid type device; do
+    if [[ $device == "$iface" && $type == 802-11-wireless &&
+          $uuid =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]; then
+      printf '%s\n' "$uuid"
+      return
+    fi
+  done < <(LC_ALL=C nmcli -w 2 -t -f UUID,TYPE,DEVICE connection show --active 2>/dev/null)
+}
+
+profile_trusted() {
+  [[ -n $1 && -f $TRUSTED_PROFILES ]] && grep -Fxq -- "$1" "$TRUSTED_PROFILES"
 }

@@ -1,0 +1,18 @@
+#!/bin/bash -p
+# Queue work outside NetworkManager's dispatcher. The backend verifies the
+# active UUID again under its operation lock before changing anything.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+case "${2-}" in
+  up)
+    uuid="${CONNECTION_UUID-}"
+    [[ $uuid =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]] || exit 0
+    [[ -f /etc/pdanet-autoconnect ]] && grep -Fxq "$uuid" /etc/pdanet-autoconnect || exit 0
+    systemctl --no-block start "pdanet-auto@$uuid.service"
+    ;;
+  down)
+    [[ -r /run/pdanet-tproxy/interface ]] || exit 0
+    read -r iface < /run/pdanet-tproxy/interface
+    [[ $iface == "$1" ]] || exit 0
+    systemctl --no-block start pdanet-watch.service
+    ;;
+esac

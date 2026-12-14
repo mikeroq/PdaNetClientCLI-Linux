@@ -1,0 +1,6 @@
+[Unit]
+Description=Recover or clean up a lost PdaNet phone link
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/pdanet-privileged maintain watch
