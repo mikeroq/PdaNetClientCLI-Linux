@@ -92,6 +92,10 @@ run
 ~/.local/bin/pdanet-tray
 ```
 
+Running `pdanet-tray` in a terminal returns the prompt automatically. You can
+close the terminal and the tray keeps running. Use `pdanet-tray --foreground`
+to keep it attached and see diagnostic messages.
+
 You can also launch **PdaNet Tray** from the desktop application menu. The
 indicator targets Xfce/Xubuntu with the Status Tray panel plugin. Other
 desktops with AppIndicator or StatusNotifier support, such as KDE Plasma,

@@ -95,6 +95,27 @@ class TrayTests(unittest.TestCase):
                 self.tray.toggle_login(item, None)
                 self.assertFalse(path.exists())
 
+    @patch.object(tray, "Gtk", create=True)
+    @patch.object(tray.os, "isatty")
+    @patch.object(tray.subprocess, "Popen")
+    def test_terminal_launch(self, spawn, isatty, gtk):
+        isatty.return_value = False
+        self.assertFalse(tray.launch_in_background([]))
+        isatty.return_value = True
+        for option in ("--foreground", "--help", "--desktop-entry"):
+            self.assertFalse(tray.launch_in_background([option]))
+        gtk.init_check.return_value = (False, [])
+        with self.assertRaises(SystemExit):
+            tray.launch_in_background([])
+        spawn.assert_not_called()
+        gtk.init_check.return_value = (True, [])
+        self.assertTrue(tray.launch_in_background([]))
+        spawn.assert_called_once_with(
+            [tray.sys.executable, str(tray.EXECUTABLE), "--foreground"],
+            start_new_session=True, stdin=tray.subprocess.DEVNULL,
+            stdout=tray.subprocess.DEVNULL, stderr=tray.subprocess.DEVNULL,
+        )
+
     @patch.object(tray.subprocess, "run")
     def test_invocation(self, run):
         run.return_value = Mock(returncode=0, stdout="output")

@@ -250,6 +250,20 @@ class Tray:
         window.show_all()
 
 
+def launch_in_background(args):
+    # Leave desktop launches, service supervisors and diagnostic options alone.
+    if args or not any(os.isatty(fd) for fd in (0, 1, 2)):
+        return False
+    if not Gtk.init_check()[0]:
+        sys.exit("Cannot open the desktop display.")
+    subprocess.Popen(
+        [sys.executable, str(EXECUTABLE), "--foreground"],
+        start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return True
+
+
 def activate(app):
     if not hasattr(app, "tray"):
         app.hold()
@@ -282,6 +296,10 @@ if __name__ == "__main__":
         from gi.repository import Gio, GLib, Gtk
     except (ImportError, ValueError) as exc:
         sys.exit(f"{exc}. Install tray dependencies with ./install.sh --with-tray")
+    if launch_in_background(sys.argv[1:]):
+        sys.exit()
     app = Gtk.Application(application_id=APP_ID)
+    app.add_main_option("foreground", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+                        "Stay attached to the terminal for diagnostics", None)
     app.connect("activate", activate)
     sys.exit(app.run(sys.argv))
