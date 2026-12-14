@@ -36,6 +36,7 @@ Commands:
   logs [LINES]    Show recent service logs (default: 50 lines)
   usb [INDEX]     Enable USB, selecting an ADB device by index if needed
   usb off         Disable USB mode and remove only its routes/ADB forward
+  usb autoconnect [status|on|off|list]  Manage automatic USB connection
   usb status      Show USB helper, interface, route, and ADB state
   usb test [INDEX] Safely test the USB protocol without changing routes
   usb logs        Show the USB helper log
@@ -192,15 +193,15 @@ autoconnect() {
 doctor() {
   local tool path mode state failed=0
   for tool in adb awk bash curl dnscrypt-proxy flock getent grep ip journalctl logger \
-      nft nohup pkexec python3 redsocks resolvectl setpriv ss systemctl timeout; do
+      nft nohup pkexec python3 redsocks resolvectl setpriv ss systemctl timeout udevadm; do
     if ! command -v "$tool" >/dev/null; then warn "Missing command: $tool"; failed=1; fi
   done
   (( failed )) || ok "Required commands found."
   for path in /usr/local/libexec/pdanet-privileged \
       /usr/local/libexec/pdanet/{pdanet-common,pdanet-network,pdanet-usb-helper} \
       /etc/nftables-pdanet.nft /etc/redsocks-pdanet.conf /etc/dnscrypt-proxy-pdanet{,-usb}.toml \
-      /etc/systemd/system/pdanet-{redsocks,dnscrypt,usb-dnscrypt,watch,auto@}.service \
-      /etc/systemd/system/pdanet-watch.timer /etc/NetworkManager/dispatcher.d/90-pdanet \
+      /etc/systemd/system/pdanet-{redsocks,dnscrypt,usb-dnscrypt,watch,auto@,usb-auto@}.service \
+      /etc/udev/rules.d/90-pdanet-usb.rules /etc/systemd/system/pdanet-watch.timer /etc/NetworkManager/dispatcher.d/90-pdanet \
       /usr/share/polkit-1/actions/org.pdanet.cli.policy; do
     mode="$(stat -c %a -- "$path" 2>/dev/null || true)"
     if [[ ! -f $path || -L $path || -z $mode || $(stat -c %u -- "$path") != 0 ]] ||
@@ -209,7 +210,7 @@ doctor() {
       failed=1
     fi
   done
-  for path in /run/pdanet{.lock,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*} "$TRUSTED_PROFILES"; do
+  for path in /run/pdanet{.lock,-usb-disconnected,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*} "$TRUSTED_PROFILES" "$TRUSTED_USB"; do
     [[ -e $path || -L $path ]] || continue
     mode="$(stat -c %a -- "$path")"
     if [[ -L $path || $(stat -c %u -- "$path") != 0 ]] || (( 8#$mode & 022 )); then
@@ -235,7 +236,7 @@ doctor() {
   if [[ $state == *'"state":"error"'* ]]; then
     warn "Inspect 'pdanet status' and 'pdanet logs'. Use 'pdanet repair' for stale state."
     failed=1
-  elif [[ $state != *'"state":"disconnected"'* ]] && ! systemctl is-active --quiet "$WATCH_TIMER"; then
+  elif [[ $state != *'"state":"disconnected"'* && $state != *'"state":"connecting"'* ]] && ! systemctl is-active --quiet "$WATCH_TIMER"; then
     warn "Connection monitoring is inactive."
     failed=1
   fi
@@ -243,7 +244,9 @@ doctor() {
 }
 
 internet_available() {
-  curl -q --noproxy '*' --silent --fail --head --max-time 5 --output /dev/null https://example.com
+  local -a family=()
+  if [[ $1 == '"usb"' ]]; then family=(-4); fi
+  curl -q "${family[@]}" --noproxy '*' --silent --fail --head --max-time 5 --output /dev/null https://example.com
 }
 
 show_status() {
@@ -293,7 +296,7 @@ show_logs() {
   journalctl -t pdanet-cli -n "$lines" --no-pager
   printf '\n%s\n' 'Proxy services'
   journalctl -u "$REDSOCKS_SERVICE" -u "$DNS_SERVICE" \
-    -u "$USB_DNS_SERVICE" -u pdanet-watch.service -u 'pdanet-auto@*.service' \
+    -u "$USB_DNS_SERVICE" -u pdanet-watch.service -u 'pdanet-auto@*.service' -u 'pdanet-usb-auto@*.service' \
     -n "$lines" --no-pager
 }
 
@@ -345,6 +348,16 @@ usb_select_serial() {
   die "Select a device with 'pdanet usb INDEX' or 'pdanet usb test INDEX'."
 }
 
+usb_connecting() {
+  local marker pid
+  for marker in "$USB_CONNECTING".*; do
+    pid="${marker##*.}"
+    # Ignore markers left by a killed job.
+    if [[ $pid =~ ^[1-9][0-9]*$ && -d /proc/$pid ]]; then return 0; fi
+  done
+  return 1
+}
+
 # Poll without contacting ADB or starting its server. Only emit fixed tokens.
 report_state() {
   local wifi="$1" tcp="$2" dns="$3" usb_dns mode=null state=disconnected link_lost=0
@@ -366,7 +379,7 @@ report_state() {
   elif [[ -z "$tcp" || -z "$dns" || -z "$usb_dns" ]]; then
     state=error
   fi
-  local extra="" uuid auto=null
+  local extra="" uuid auto=null serial="" usb_auto=null
   if [[ $mode == '"wifi"' && -f "$PDANET_STATE_DIR/lost" ]] ||
       [[ $mode == '"usb"' && -f "$PDANET_USB_STATE_DIR/lost" ]]; then
     state=reconnecting
@@ -375,7 +388,11 @@ report_state() {
       systemctl is-active --quiet "$WATCH_TIMER" >/dev/null 2>&1; then
     state=reconnecting
   fi
-  if [[ $state == connected && ${4:-} == --health ]] && ! internet_available; then
+  if [[ $mode != '"wifi"' ]] && usb_connecting; then
+    state=connecting
+    mode='"usb"'
+  fi
+  if [[ $state == connected && ${4:-} == --health ]] && ! internet_available "$mode"; then
     state=no-internet
   fi
   if [[ ${5:-} == human ]]; then
@@ -387,7 +404,16 @@ report_state() {
     if [[ -n $uuid ]]; then
       if profile_trusted "$uuid"; then auto=true; else auto=false; fi
     fi
-    printf -v extra ',"wifi_uuid":"%s","autoconnect":%s' "$uuid" "$auto"
+    if [[ $mode == '"usb"' && ( $state == connected || $state == no-internet ) ]]; then
+      serial="$(saved_value "$PDANET_USB_SERIAL_FILE")"
+      if [[ $serial =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ ]]; then
+        if [[ -n $(usb_trusted_uid "$serial") ]]; then usb_auto=true; else usb_auto=false; fi
+      else
+        serial=""
+      fi
+    fi
+    printf -v extra ',"wifi_uuid":"%s","autoconnect":%s,"usb_serial":"%s","usb_autoconnect":%s' \
+      "$uuid" "$auto" "$serial" "$usb_auto"
   fi
   printf '{"state":"%s","mode":%s%s}\n' "$state" "$mode" "$extra"
 }
@@ -470,10 +496,33 @@ usb_show_logs() {
   fi
 }
 
+usb_autoconnect() {
+  local action="${1:-status}" serial="${2:-}"
+  case "$action" in
+    list)
+      if [[ -f $TRUSTED_USB ]]; then awk '{print $1}' "$TRUSTED_USB"; fi
+      return ;;
+    on|off|status) ;;
+    *) die "Usage: pdanet usb autoconnect [status|on|off|list] [SERIAL]" ;;
+  esac
+  if [[ -z $serial ]]; then serial="$(saved_value "$PDANET_USB_SERIAL_FILE")"; fi
+  [[ $serial =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ ]] || die "Connect a USB phone first or specify its serial."
+  if [[ $action == status ]]; then
+    if [[ -n $(usb_trusted_uid "$serial") ]]; then
+      echo "USB auto-connect on for $serial"
+    else
+      echo "USB auto-connect off for $serial"
+    fi
+  else
+    privileged configure "usb-$action" "$serial"
+  fi
+}
+
 usb_main() {
   case "${1:-on}" in
     on|start) usb_turn_on "${2:-}" ;;
     off|stop) privileged disconnect usb ;;
+    autoconnect) usb_autoconnect "${2:-status}" "${3:-}" ;;
     status) usb_show_status ;;
     test) usb_run_test "${2:-}" ;;
     logs) usb_show_logs "${2:-80}" ;;
@@ -507,7 +556,7 @@ main() {
     test) run_test ;;
     speedtest|speed) run_speedtest ;;
     logs) show_logs "${2:-50}" ;;
-    usb) usb_main "${2:-on}" "${3:-}" ;;
+    usb) usb_main "${2:-on}" "${3:-}" "${4:-}" ;;
     help|-h|--help) usage ;;
     *)
       usage >&2

@@ -10,6 +10,7 @@ readonly REDSOCKS_SERVICE="pdanet-redsocks.service"
 readonly DNS_SERVICE="pdanet-dnscrypt.service"
 readonly USB_DNS_SERVICE="pdanet-usb-dnscrypt.service"
 readonly USB_BRIDGE=/usr/local/libexec/pdanet/pdanet-usb-helper
+readonly USB_CONNECTING=/run/pdanet-usb-connecting
 readonly PDANET_USB_STATE_DIR="/run/pdanet-usb"
 readonly PDANET_USB_IFACE="${PDANET_USB_IFACE:-pdanet0}"
 readonly USB_OWNER_FILE="$PDANET_USB_STATE_DIR/adb-uid"
@@ -127,4 +128,11 @@ wifi_uuid() {
 
 profile_trusted() {
   [[ -n $1 && -f $TRUSTED_PROFILES ]] && grep -Fxq -- "$1" "$TRUSTED_PROFILES"
+}
+
+readonly TRUSTED_USB=/etc/pdanet-usb-autoconnect
+
+usb_trusted_uid() {
+  [[ -f $TRUSTED_USB ]] || return 0
+  awk -v serial="$1" 'NF == 2 && "x"$1 == "x"serial {print $2; exit}' "$TRUSTED_USB"
 }

@@ -9,20 +9,33 @@ umask 022
 
 # Never interpret an argument as a command, path, option or shell fragment.
 uuid_pattern='^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$'
+serial_pattern='^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$'
 case "${1-}" in
   connect)
     case "${2-}" in
       wifi|restart) (( $# == 2 )) || exit 2 ;;
-      usb) [[ $# == 3 && $3 =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ ]] || exit 2 ;;
+      usb) [[ $# == 3 && $3 =~ $serial_pattern ]] || exit 2 ;;
       *) exit 2 ;;
     esac ;;
   disconnect) [[ $# == 2 && ( $2 == all || $2 == usb || $2 == repair ) ]] || exit 2 ;;
   configure)
-    [[ $# == 3 && ( $2 == on || $2 == off ) && $3 =~ $uuid_pattern ]] || exit 2 ;;
+    [[ $# == 3 ]] || exit 2
+    case "$2" in
+      on|off) [[ $3 =~ $uuid_pattern ]] || exit 2 ;;
+      usb-on|usb-off) [[ $3 =~ $serial_pattern ]] || exit 2 ;;
+      *) exit 2 ;;
+    esac ;;
   maintain)
     # Internal systemd operations are never exposed through pkexec.
     [[ ! -v PKEXEC_UID ]] || exit 2
-    [[ ($# == 2 && $2 == watch) || ($# == 3 && $2 == auto && $3 =~ $uuid_pattern) ]] || exit 2 ;;
+    if [[ $# == 3 && $2 == usb-auto && $3 == /sys/devices/* ]]; then
+      # Derive only the kernel port name. Never open a caller-supplied path.
+      port="${3##*/}"
+      [[ $port =~ ^[0-9]+-[0-9]+(\.[0-9]+)*$ ]] || exit 2
+      set -- maintain usb-auto "$port"
+    else
+      [[ ($# == 2 && $2 == watch) || ($# == 3 && $2 == auto && $3 =~ $uuid_pattern) ]] || exit 2
+    fi ;;
   *) exit 2 ;;
 esac
 
@@ -43,13 +56,16 @@ trusted /usr/local /usr/local/libexec /usr/local/libexec/pdanet \
 if [[ -e /etc/pdanet-autoconnect || -L /etc/pdanet-autoconnect ]]; then
   trusted /etc/pdanet-autoconnect
 fi
-if [[ $1 == connect || $2 == auto ]]; then
+if [[ -e /etc/pdanet-usb-autoconnect || -L /etc/pdanet-usb-autoconnect ]]; then
+  trusted /etc/pdanet-usb-autoconnect
+fi
+if [[ $1 == connect || $2 == auto || $2 == usb-auto ]]; then
   trusted /etc/nftables-pdanet.nft /etc/redsocks-pdanet.conf \
     /etc/dnscrypt-proxy-pdanet{,-usb}.toml \
     /etc/systemd/system/pdanet-{redsocks,dnscrypt,usb-dnscrypt,watch}.service \
     /etc/systemd/system/pdanet-watch.timer
 fi
-for path in /run/pdanet{.lock,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*}; do
+for path in /run/pdanet{.lock,-usb-connecting.$$,-usb-disconnected,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*}; do
   if [[ -e "$path" || -L "$path" ]]; then trusted "$path"; fi
 done
 

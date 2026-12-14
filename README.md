@@ -97,13 +97,45 @@ again. Run `pdanet autoconnect off` to forget the current profile, or
 `pdanet autoconnect off UUID` to forget a listed profile while away from it.
 Changing the preference leaves the current connection alone.
 
+### Automatic USB connection
+
+Connect the phone manually once with **Connect via USB** or `pdanet usb`.
+While connected, select **Auto-connect this USB device** in the tray or run
+`pdanet usb autoconnect on`. Approve the administrator prompt. You can manage
+the preference without the tray.
+
+```bash
+pdanet usb autoconnect status
+pdanet usb autoconnect list
+pdanet usb autoconnect off          # Forget the active phone
+pdanet usb autoconnect off SERIAL   # Forget a listed phone while unplugged
+```
+
+On the next USB attachment, udev starts a systemd job. It checks the
+physical USB serial against the saved list, then waits about 20 seconds
+at most under normal ADB response times for authorization and the PdaNet
+service. The first retries come after 0.25, 0.5 and 1 second, then every
+two seconds. Keep USB debugging and **USB Tether** enabled. If the phone takes
+longer, connect manually or replug it. Manual disconnect stays in effect
+until the next USB attachment. Auto-connect leaves active PdaNet Wi-Fi
+and other phones alone. It works with the tray closed.
+
+This machine-wide preference stores the serial and enrolling user's UID
+in `/etc/pdanet-usb-autoconnect`. ADB runs as that user. Only enroll trusted
+phones. USB serials can be spoofed. Remove entries before deleting the
+corresponding user account. Devices need a stable serial matching ADB and
+a USB debugging interface recognized by udev. Wireless ADB does not trigger
+auto-connect.
+
+### Link cleanup
+
 While tethering, `pdanet-watch.timer` checks the local phone link about every
 five seconds. A lost link enters **Reconnecting** for a 15-second grace
 period measured from detection. If the same Wi-Fi link returns, the backend
 reapplies PdaNet DNS. If the link stays down, it removes PdaNet's proxy or
 USB configuration and stops the timer. Switching to a different Wi-Fi UUID
-on the same interface triggers cleanup as soon as detected. A terminated
-USB tunnel requires a new `pdanet usb` connection. The tray reports changes
+on the same interface triggers cleanup as soon as detected. For an unenrolled phone,
+restart a lost USB tunnel with `pdanet usb`. The tray reports changes
 when running. Cleanup also works with the tray closed.
 
 ## Connection health and recovery
@@ -123,6 +155,9 @@ pdanet repair
   every ten seconds until the first success. Blocking that site can cause a
   false alarm. Internet failure alone never triggers cleanup. The CLI's
   `--health` option reports the result of a single check immediately.
+- USB setup verifies IPv4 DNS on the tunnel. If the first lookup fails or
+  takes over two seconds, PdaNet retries with a different name for up to
+  13 seconds. If both fail, PdaNet rolls back the USB connection.
 - `pdanet doctor` checks installed commands, permissions, system files,
   service state and NetworkManager availability without elevation. It exits
   nonzero for detected faults. Missing optional auto-connect support and
@@ -172,10 +207,13 @@ Only one instance runs per session. The tray refuses to run as root.
 - **Start at login** adds or removes a per-user XDG autostart entry. It starts
   only the indicator. **Quit tray** leaves tethering active.
 - Every five seconds the tray reads `pdanet status --json`, including changes
-  made from a terminal. The result is one object such as
-  `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`,
+  made from a terminal. USB auto-connect also triggers a refresh when setup
+  starts and ends, so the tray can show **Connecting USB…** while Android
+  initializes. The result is one object such as
+  `{"state":"connected","mode":"wifi"}`. State is `connecting` (automatic USB setup), `connected`, `disconnected`,
   `reconnecting` or `error`. Mode is `wifi`, `usb` or `null` when no mode is identified.
-  Add `--details` for `wifi_uuid` and `autoconnect` (null when unavailable).
+  Add `--details` for `wifi_uuid`, `autoconnect`, `usb_serial` and `usb_autoconnect`.
+  An unavailable identifier is empty and its corresponding preference is null.
   Add `--health` instead to include the same details and allow the extra
   state `no-internet`. The default JSON status performs no Internet probe.
 
@@ -188,8 +226,8 @@ the lock. Start the tray again. Existing passwordless access is preserved.
 
 Run `./uninstall.sh` as the installing user from this checkout. It requests
 PolicyKit authorization to disconnect PdaNet and remove its systemd units,
-configuration, backend, PolicyKit actions, group rule, trusted UUID list,
-dispatcher and timer. It also removes the
+configuration, backend, PolicyKit actions, group rule, trusted UUID and USB
+lists, udev rule, dispatcher and timer. It also removes the
 user executables, launcher and autostart entry. Shared packages and group
 memberships stay intact. The group confers no PdaNet permissions after removal.
 Reinstalling the group rule restores access for all remaining members. If you changed the install
@@ -306,7 +344,9 @@ The policy rule test uses Node.js when available. Tests use simulated group
 membership and stubbed networking. To validate a deployment, check both a
 member and a nonmember account on a disposable host. Confirm that connection
 changes prompt only the nonmember, that installation still prompts, and that
-both Wi-Fi and USB disconnect cleanly.
+both Wi-Fi and USB disconnect cleanly. With a trusted phone, test replugging
+both before and after automatic cleanup. Check that manual disconnect leaves
+the phone disconnected while the cable stays plugged in.
 
 ## Files
 

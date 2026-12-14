@@ -13,6 +13,15 @@ loader.exec_module(tray)
 
 
 class TrayTests(unittest.TestCase):
+    def test_usb_preference(self):
+        self.poll('{"state":"connected","mode":"usb","usb_serial":"phone","usb_autoconnect":false}')
+        self.tray.usb_auto.get_state.return_value.get_boolean.return_value = False
+        self.tray.start("usb-auto")
+        self.complete(("usb", "autoconnect", "on", "phone"), "")
+        self.poll('{"state":"disconnected","mode":null}')
+        self.tray.start("usb-auto")
+        self.assertFalse(self.queue)
+
     def setUp(self):
         self.tray = tray.Tray.__new__(tray.Tray)
         self.tray.current = None
@@ -20,6 +29,8 @@ class TrayTests(unittest.TestCase):
         self.tray.health_failures = 0
         self.tray.wifi_uuid = None
         self.tray.auto = Mock()
+        self.tray.usb_serial = None
+        self.tray.usb_auto = Mock()
         glib = patch.object(tray, "GLib", create=True)
         glib.start()
         self.addCleanup(glib.stop)
@@ -87,6 +98,28 @@ class TrayTests(unittest.TestCase):
         self.assertEqual(self.tray.current, ("error", None))
         self.assertEqual(tray.commands(*self.tray.current), {"logs": ("logs",)})
         self.assertEqual(tray.commands("error", "usb")["logs"], ("usb", "logs"))
+
+    @patch.object(tray, "Gio", create=True)
+    def test_usb_auto_events(self, gio):
+        self.poll('{"state":"disconnected","mode":null}')
+        marker = Mock()
+        marker.get_basename.return_value = "pdanet-usb-connecting.123"
+        events = gio.FileMonitorEvent
+        self.tray.refresh()
+        self.tray.usb_event(None, marker, None, events.CREATED)
+        self.complete(("status", "--json", "--health"), '{"state":"disconnected","mode":null}')
+        self.complete(("status", "--json", "--health"), '{"state":"connecting","mode":"usb"}')
+        self.tray.render.assert_called_with("connecting", "usb")
+        self.assertEqual(tray.commands(*self.tray.current), {"logs": ("usb", "logs")})
+        self.tray.notify.assert_not_called()
+        self.tray.usb_event(None, marker, None, events.DELETED)
+        self.complete(("status", "--json", "--health"), '{"state":"connected","mode":"usb"}')
+        self.tray.notify.assert_called_once_with("Connected via USB")
+
+    def test_usb_auto_failure(self):
+        self.poll('{"state":"connecting","mode":"usb"}')
+        self.poll('{"state":"disconnected","mode":null}')
+        self.assertIn("auto-connect failed", self.tray.notify.call_args.args[0])
 
     def test_slow_dns_after_reconnect(self):
         self.poll('{"state":"disconnected","mode":null}')

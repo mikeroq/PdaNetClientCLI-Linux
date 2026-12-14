@@ -1,0 +1,11 @@
+[Unit]
+Description=Connect PdaNet on trusted USB device %f
+BindsTo=%i.device
+After=%i.device
+ConditionPathExists=%f/serial
+
+[Service]
+Type=oneshot
+# Keep the tunnel process alive after the launcher exits.
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/pdanet-privileged maintain usb-auto %f

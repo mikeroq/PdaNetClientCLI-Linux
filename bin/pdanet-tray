@@ -65,6 +65,7 @@ Terminal=false
 def parse_status(data):
     state, mode = data["state"], data["mode"]
     if (state in ("connected", "no-internet", "reconnecting") and mode in ("wifi", "usb")
+            or state == "connecting" and mode == "usb"
             or state == "disconnected" and mode is None
             or state == "error" and mode in MODES):
         return state, mode
@@ -112,6 +113,7 @@ class Tray:
         self.next_health = 0
         self.health_failures = 0
         self.wifi_uuid = None
+        self.usb_serial = None
         self.indicator = Indicator.Indicator.new(
             APP_ID, ICONS["disconnected"], Indicator.IndicatorCategory.APPLICATION_STATUS)
         self.menu = Gio.Menu()
@@ -133,7 +135,7 @@ class Tray:
             key = action.get_name()
             self.actions.add_action(action)
             group.append_item(menu_item(key, label, icon))
-            row_type = Gtk.CheckMenuItem if key in ("login", "auto") else Gtk.MenuItem
+            row_type = Gtk.CheckMenuItem if key in ("login", "auto", "usb-auto") else Gtk.MenuItem
             row = row_type(label=label, action_name="indicator." + key)
             self.panel_menu.append(row)
             if icon:
@@ -170,6 +172,11 @@ class Tray:
         self.auto.set_enabled(False)
         self.auto.connect("activate", lambda *_: self.start("auto"))
         add(preferences, self.auto, "Auto-connect this Wi-Fi")
+        self.usb_auto = Gio.SimpleAction.new_stateful(
+            "usb-auto", None, GLib.Variant.new_boolean(False))
+        self.usb_auto.set_enabled(False)
+        self.usb_auto.connect("activate", lambda *_: self.start("usb-auto"))
+        add(preferences, self.usb_auto, "Auto-connect this USB device")
         login = Gio.SimpleAction.new_stateful(
             "login", None, GLib.Variant.new_boolean(AUTOSTART.is_file()))
         login.connect("activate", self.toggle_login)
@@ -199,6 +206,14 @@ class Tray:
             self.indicator.set_menu(self.panel_menu)
             self.set_icon = self.indicator.set_icon_full
         self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+        # A file event only triggers a new CLI sample. Polling still works
+        # if the desktop cannot monitor /run.
+        try:
+            self.monitor = Gio.File.new_for_path("/run").monitor_directory(
+                Gio.FileMonitorFlags.NONE, None)
+            self.monitor.connect("changed", self.usb_event)
+        except GLib.Error:
+            pass
         GLib.timeout_add_seconds(5, self.refresh)
         self.refresh()
 
@@ -234,9 +249,17 @@ class Tray:
             self.header.append_item(menu_item("status", label, icon))
             self.displayed = label
         self.auto.set_enabled(bool(self.wifi_uuid) and not self.busy)
+        self.usb_auto.set_enabled(bool(self.usb_serial) and not self.busy)
         enabled = commands(*self.current) if not self.busy else {}
         for key, item in self.items.items():
             item.set_enabled(key in enabled)
+
+    def usb_event(self, monitor, file, other, event):
+        if (event in (Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.DELETED)
+                and file.get_basename().startswith("pdanet-usb-connecting.")):
+            self.generation += 1
+            self.next_health = 0
+            self.refresh()
 
     def refresh(self):
         if not EXECUTABLE.exists():
@@ -293,10 +316,12 @@ class Tray:
             data, snapshot = {}, ("error", None)
         uuid = data.get("wifi_uuid") if isinstance(data.get("autoconnect"), bool) else None
         snapshot = self.health_state(snapshot, check, uuid != self.wifi_uuid)
+        self.usb_serial = data.get("usb_serial") if isinstance(data.get("usb_autoconnect"), bool) else None
+        self.usb_auto.set_state(GLib.Variant.new_boolean(data.get("usb_autoconnect") is True))
         self.wifi_uuid = uuid
         self.auto.set_state(GLib.Variant.new_boolean(data.get("autoconnect") is True))
         state, mode = snapshot
-        if snapshot != self.current and state != "checking" and (self.current or state == "error"):
+        if snapshot != self.current and state not in ("checking", "connecting") and (self.current or state == "error"):
             if state == "error" and mode == "wifi":
                 self.notify("Wi-Fi proxy unavailable. Rejoin the phone network or choose Disconnect.")
             elif state == "error":
@@ -307,6 +332,8 @@ class Tray:
                 self.notify("Phone link lost. Waiting for it to return…")
             elif state == "connected":
                 self.notify("Connected via " + MODES[mode])
+            elif self.current[0] == "connecting":
+                self.notify("USB auto-connect failed. Check USB debugging and USB Tether.")
             elif self.current[0] == "reconnecting":
                 self.notify("Phone link lost. PdaNet disconnected automatically.")
             elif self.current[1]:
@@ -320,6 +347,9 @@ class Tray:
         if action == "auto" and self.wifi_uuid:
             choice = "off" if self.auto.get_state().get_boolean() else "on"
             args = ("autoconnect", choice, self.wifi_uuid)
+        elif action == "usb-auto" and self.usb_serial:
+            choice = "off" if self.usb_auto.get_state().get_boolean() else "on"
+            args = ("usb", "autoconnect", choice, self.usb_serial)
         else:
             args = commands(*self.current).get(action)
         if not args:
