@@ -16,10 +16,14 @@ MODULES = HELPER.parent / "pdanet"
 POLICY = Path("/usr/share/polkit-1/actions/org.pdanet.cli.policy")
 RULE = Path("/usr/share/polkit-1/rules.d/49-pdanet-cli.rules")
 LEGACY = Path("/etc/polkit-1/localauthority/50-local.d/49-pdanet-cli.pkla")
-UNITS = ("pdanet-redsocks.service", "pdanet-dnscrypt.service", "pdanet-usb-dnscrypt.service")
+DISPATCHER = Path("/etc/NetworkManager/dispatcher.d/90-pdanet")
+TRUSTED = Path("/etc/pdanet-autoconnect")
+UNITS = ("pdanet-watch.timer", "pdanet-watch.service", "pdanet-auto@.service",
+         "pdanet-redsocks.service", "pdanet-dnscrypt.service", "pdanet-usb-dnscrypt.service")
 CONFIGS = ("nftables-pdanet.nft", "redsocks-pdanet.conf", "dnscrypt-proxy-pdanet.toml",
            "dnscrypt-proxy-pdanet-usb.toml")
 FILES = {
+    DISPATCHER: PROJECT / "system/etc/NetworkManager/dispatcher.d/90-pdanet",
     **{Path("/etc") / name: PROJECT / "system/etc" / name for name in CONFIGS},
     **{Path("/etc/systemd/system") / name: PROJECT / "system/etc/systemd/system" / name
        for name in UNITS},
@@ -51,7 +55,7 @@ def install_file(source, target):
         with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
             shutil.copyfileobj(inp, out)
             os.fchown(fd, 0, 0)
-            os.fchmod(fd, 0o755 if target == HELPER else 0o644)
+            os.fchmod(fd, 0o755 if target in (HELPER, DISPATCHER) else 0o644)
         os.replace(temp, target)
     finally:
         Path(temp).unlink(missing_ok=True)
@@ -115,9 +119,9 @@ def remove():
     if Path("/run/pdanet-tproxy").exists() or Path("/run/pdanet-usb").exists():
         raise SystemExit("PdaNet is still active. Retry removal.")
     for unit in UNITS:
-        if (Path("/etc/systemd/system") / unit).is_file():
+        if (Path("/etc/systemd/system") / unit).is_file() and "@" not in unit:
             subprocess.run(["systemctl", "disable", "--now", unit], check=True)
-    for path in (RULE, LEGACY, *reversed(FILES), Path("/run/pdanet-usb-helper.log")):
+    for path in (RULE, LEGACY, TRUSTED, *reversed(FILES), Path("/run/pdanet-usb-helper.log")):
         if path.parent.exists():
             check_directory(path.parent)
             path.unlink(missing_ok=True)
@@ -153,6 +157,8 @@ def main():
         for target, source in FILES.items():
             install_file(source, target)
         subprocess.run(["systemctl", "daemon-reload"], check=True)
+        if Path("/run/pdanet-tproxy/interface").exists() or Path("/run/pdanet-usb/adb-uid").exists():
+            subprocess.run(["systemctl", "start", "pdanet-watch.timer"], check=True)
         if sys.argv[1] == "passwordless":
             grant_access(uid)
 

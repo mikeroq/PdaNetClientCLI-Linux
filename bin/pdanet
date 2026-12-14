@@ -27,7 +27,10 @@ Commands:
   on              Enable transparent TCP and DNS proxying
   off             Disable proxying and restore normal DNS
   restart         Disable and re-enable proxying
-  status [--json] Show the current proxy state
+  status [--json] [--health|--details]  Show state, optionally checking Internet access
+  autoconnect [status|on|off|list]  Manage the current NetworkManager Wi-Fi profile
+  doctor          Check dependencies, system files and services
+  repair          Remove stale PdaNet state when the link is down
   test            Test DNS and HTTPS through the transparent proxy
   speedtest       Measure download and upload speed through PdaNet
   logs [LINES]    Show recent service logs (default: 50 lines)
@@ -158,12 +161,89 @@ run_speedtest() {
   printf '  Upload:   %s Mbps\n' "$(format_mbps "$upload_speed")"
 }
 
-wifi_reachable() {
-  # A saved interface and active services can outlive the phone's hotspot.
-  local iface="$1" route
-  route="$(ip -4 route get "$PDANET_PROXY_HOST" 2>/dev/null)" || return 1
-  [[ " $route " == *" dev $iface "* && "$route" != *linkdown* ]] || return 1
-  proxy_reachable 2 >/dev/null 2>&1
+autoconnect() {
+  local action="${1:-status}" uuid
+  if [[ $action == off && -n ${2:-} ]]; then
+    # An administrator can forget a saved network while away from it.
+    privileged configure off "$2"
+  fi
+  uuid="$(wifi_uuid "$(default_iface)")"
+  case "$action" in
+    list)
+      if [[ -f $TRUSTED_PROFILES ]]; then cat "$TRUSTED_PROFILES"; fi
+      ;;
+    status)
+      if [[ -z $uuid ]]; then
+        echo "No active NetworkManager Wi-Fi profile on the default route."
+      elif profile_trusted "$uuid"; then
+        echo "Auto-connect on for $uuid"
+      else
+        echo "Auto-connect off for $uuid"
+      fi
+      ;;
+    on|off)
+      [[ -n $uuid ]] || die "Join a NetworkManager Wi-Fi network first."
+      [[ -z ${2:-} || $uuid == "$2" ]] || die "Wi-Fi profile changed. Try again."
+      privileged configure "$action" "$uuid" ;;
+    *) die "Usage: pdanet autoconnect [status|on|off|list]" ;;
+  esac
+}
+
+doctor() {
+  local tool path mode state failed=0
+  for tool in adb awk bash curl dnscrypt-proxy flock getent grep ip journalctl logger \
+      nft nohup pkexec python3 redsocks resolvectl setpriv ss systemctl timeout; do
+    if ! command -v "$tool" >/dev/null; then warn "Missing command: $tool"; failed=1; fi
+  done
+  (( failed )) || ok "Required commands found."
+  for path in /usr/local/libexec/pdanet-privileged \
+      /usr/local/libexec/pdanet/{pdanet-common,pdanet-network,pdanet-usb-helper} \
+      /etc/nftables-pdanet.nft /etc/redsocks-pdanet.conf /etc/dnscrypt-proxy-pdanet{,-usb}.toml \
+      /etc/systemd/system/pdanet-{redsocks,dnscrypt,usb-dnscrypt,watch,auto@}.service \
+      /etc/systemd/system/pdanet-watch.timer /etc/NetworkManager/dispatcher.d/90-pdanet \
+      /usr/share/polkit-1/actions/org.pdanet.cli.policy; do
+    mode="$(stat -c %a -- "$path" 2>/dev/null || true)"
+    if [[ ! -f $path || -L $path || -z $mode || $(stat -c %u -- "$path") != 0 ]] ||
+        (( 8#$mode & 022 )); then
+      warn "Missing or unsafe: $path"
+      failed=1
+    fi
+  done
+  for path in /run/pdanet{.lock,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*} "$TRUSTED_PROFILES"; do
+    [[ -e $path || -L $path ]] || continue
+    mode="$(stat -c %a -- "$path")"
+    if [[ -L $path || $(stat -c %u -- "$path") != 0 ]] || (( 8#$mode & 022 )); then
+      warn "Unsafe permissions: $path. Reinstall from a trusted checkout."
+      failed=1
+    fi
+  done
+  for path in /usr/local/libexec/pdanet-privileged /etc/NetworkManager/dispatcher.d/90-pdanet; do
+    if [[ ! -x $path ]]; then warn "Not executable: $path"; failed=1; fi
+  done
+  if id -nG | tr ' ' '\n' | grep -qx pdanet; then
+    ok "Current session belongs to the pdanet group."
+  else
+    printf 'PolicyKit may request administrator authentication.\n'
+  fi
+  if command -v nmcli >/dev/null; then autoconnect status; else warn "NetworkManager auto-connect unavailable."; fi
+  if ! systemctl is-active --quiet systemd-resolved.service; then
+    warn "systemd-resolved is not running."
+    failed=1
+  fi
+  state="$(show_status --json)"
+  printf 'Connection: %s\n' "$state"
+  if [[ $state == *'"state":"error"'* ]]; then
+    warn "Inspect 'pdanet status' and 'pdanet logs'. Use 'pdanet repair' for stale state."
+    failed=1
+  elif [[ $state != *'"state":"disconnected"'* ]] && ! systemctl is-active --quiet "$WATCH_TIMER"; then
+    warn "Connection monitoring is inactive."
+    failed=1
+  fi
+  (( failed == 0 ))
+}
+
+internet_available() {
+  curl -q --noproxy '*' --silent --fail --head --max-time 5 --output /dev/null https://example.com
 }
 
 show_status() {
@@ -183,11 +263,15 @@ show_status() {
     overall="disabled"
   fi
 
-  if [[ ${1:-} == --json ]]; then
-    status_json "$upstream" "$redsocks_state" "$dns_state"
+  if [[ ${1:-} == --json || ${2:-} == --json ]]; then
+    local detail="${2:-}"
+    if [[ ${1:-} == --health ]]; then detail=--health; fi
+    report_state "$upstream" "$redsocks_state" "$dns_state" "$detail"
     return
   fi
-
+  if [[ ${1:-} == --health ]]; then
+    report_state "$upstream" "$redsocks_state" "$dns_state" --health human
+  fi
   printf 'PdaNet proxy: %s\n' "$overall"
   printf '  Interface:    %s\n' "${iface:-none}"
   printf '  TCP service:  %s\n' "${redsocks_state:-unknown}"
@@ -209,7 +293,7 @@ show_logs() {
   journalctl -t pdanet-cli -n "$lines" --no-pager
   printf '\n%s\n' 'Proxy services'
   journalctl -u "$REDSOCKS_SERVICE" -u "$DNS_SERVICE" \
-    -u "$USB_DNS_SERVICE" \
+    -u "$USB_DNS_SERVICE" -u pdanet-watch.service -u 'pdanet-auto@*.service' \
     -n "$lines" --no-pager
 }
 
@@ -261,19 +345,17 @@ usb_select_serial() {
   die "Select a device with 'pdanet usb INDEX' or 'pdanet usb test INDEX'."
 }
 
-usb_route_active() {
-  ip -4 route show exact 0.0.0.0/1 | grep -qF "dev $PDANET_USB_IFACE"
-}
-
 # Poll without contacting ADB or starting its server. Only emit fixed tokens.
-status_json() {
-  local wifi="$1" tcp="$2" dns="$3" usb_dns mode=null state=disconnected
+report_state() {
+  local wifi="$1" tcp="$2" dns="$3" usb_dns mode=null state=disconnected link_lost=0
   usb_dns="$(systemctl is-active "$USB_DNS_SERVICE" 2>/dev/null || true)"
   if [[ -d "$PDANET_USB_STATE_DIR" || "$usb_dns" == active ]]; then
     mode='"usb"'
     state=error
-    if [[ "$usb_dns" == active ]] && usb_helper_running && usb_route_active; then
-      state=connected
+    if usb_helper_running && usb_route_active; then
+      if [[ "$usb_dns" == active ]]; then state=connected; fi
+    else
+      link_lost=1
     fi
   elif [[ "$wifi" == reachable ]]; then
     mode='"wifi"'
@@ -284,15 +366,38 @@ status_json() {
   elif [[ -z "$tcp" || -z "$dns" || -z "$usb_dns" ]]; then
     state=error
   fi
-  printf '{"state":"%s","mode":%s}\n' "$state" "$mode"
+  local extra="" uuid auto=null
+  if [[ $mode == '"wifi"' && -f "$PDANET_STATE_DIR/lost" ]] ||
+      [[ $mode == '"usb"' && -f "$PDANET_USB_STATE_DIR/lost" ]]; then
+    state=reconnecting
+  fi
+  if [[ $state == error && ( $wifi == unreachable || $link_lost == 1 ) ]] &&
+      systemctl is-active --quiet "$WATCH_TIMER" >/dev/null 2>&1; then
+    state=reconnecting
+  fi
+  if [[ $state == connected && ${4:-} == --health ]] && ! internet_available; then
+    state=no-internet
+  fi
+  if [[ ${5:-} == human ]]; then
+    printf 'Connection health: %s\n' "${state//-/ }"
+    return
+  fi
+  if [[ ${4:-} == --details || ${4:-} == --health ]]; then
+    uuid="$(wifi_uuid "$(default_iface)")"
+    if [[ -n $uuid ]]; then
+      if profile_trusted "$uuid"; then auto=true; else auto=false; fi
+    fi
+    printf -v extra ',"wifi_uuid":"%s","autoconnect":%s' "$uuid" "$auto"
+  fi
+  printf '{"state":"%s","mode":%s%s}\n' "$state" "$mode" "$extra"
 }
 
 usb_show_status() {
   local serial target local_port pid helper_state iface_state route_state forward_state dns_state
 
-  serial="$(usb_saved_value "$PDANET_USB_SERIAL_FILE")"
-  target="$(usb_saved_value "$PDANET_USB_TARGET_FILE")"
-  local_port="$(usb_saved_value "$PDANET_USB_PORT_FILE")"
+  serial="$(saved_value "$PDANET_USB_SERIAL_FILE")"
+  target="$(saved_value "$PDANET_USB_TARGET_FILE")"
+  local_port="$(saved_value "$PDANET_USB_PORT_FILE")"
   pid="$(usb_helper_pid)"
   helper_state="stopped"
   iface_state="missing"
@@ -395,7 +500,10 @@ main() {
       ;;
     off) privileged disconnect all ;;
     restart) privileged connect restart ;;
-    status) show_status "${2:-}" ;;
+    status) show_status "${2:-}" "${3:-}" ;;
+    autoconnect) autoconnect "${2:-status}" "${3:-}" ;;
+    doctor) doctor ;;
+    repair) privileged disconnect repair ;;
     test) run_test ;;
     speedtest|speed) run_speedtest ;;
     logs) show_logs "${2:-50}" ;;

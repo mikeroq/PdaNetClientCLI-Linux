@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the active PdaNet phone link
+
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=5s
+AccuracySec=1s

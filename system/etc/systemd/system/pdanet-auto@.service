@@ -1,0 +1,7 @@
+[Unit]
+Description=Connect PdaNet on trusted Wi-Fi profile %i
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/pdanet-privileged maintain auto %i

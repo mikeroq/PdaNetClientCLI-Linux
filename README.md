@@ -20,7 +20,7 @@ The default installer performs these steps.
 - Installs `pdanet` to `~/.local/bin`.
 - Installs user-side probes and the isolated USB test helper to `~/.local/libexec`.
 - Installs nftables, redsocks, dnscrypt-proxy, and systemd configuration
-  under `/etc`.
+  under `/etc`, including a NetworkManager dispatcher and a link monitor timer.
 - Uses PolicyKit (`pkexec`) for privileged operations.
 - Validates the CLI and USB protocol codec.
 
@@ -56,13 +56,13 @@ installation, so it cannot be combined with `--skip-system`.
   another user's session. This permission also applies outside the desktop.
   An administrator can revoke it with `sudo gpasswd -d USER pdanet`. End the
   affected user's sessions to refresh membership.
-- PolicyKit grants only `org.pdanet.cli.connect` and
+- The passwordless group rule grants only `org.pdanet.cli.connect` and
   `org.pdanet.cli.disconnect`. Both actions bind to
   `/usr/local/libexec/pdanet-privileged` and a specific first argument.
   Other users follow the administrator authentication policy. Installation,
   removal, package changes and group management require separate administrative
   approval. Review the checkout before granting that approval.
-- The helper accepts fixed operations and a restricted ADB serial. It uses a
+- The helper accepts fixed operations, UUIDs and restricted ADB serials. It uses a
   clean environment, system executable search paths and root-owned modules
   under `/usr/local/libexec/pdanet/`. It rejects unsafe permissions and
   symlinks on protected files. The privileged USB bridge runs with isolated
@@ -71,15 +71,65 @@ installation, so it cannot be combined with `--skip-system`.
 - Status, logs, connection tests and USB device selection stay in the user
   session. No persistent privilege broker or sudoers entry is installed.
 
-### Direct backend interface
+## Automatic connection and cleanup
 
-A future root-owned NetworkManager dispatcher can execute
-`/usr/local/libexec/pdanet-privileged` directly without a session or
-authentication agent. The complete argument list is `connect wifi`,
-`connect restart`, `connect usb SERIAL`, `disconnect usb` or `disconnect all`.
-For direct USB operation, provide an authorized device serial and a running
-local ADB server. The dispatcher path uses UID 65534 for the ADB client.
-No dispatcher is installed automatically.
+**Auto-connect is off by default.** Join the phone's Wi-Fi Direct network,
+then choose **Auto-connect this Wi-Fi** in the tray or run the following commands.
+
+```bash
+pdanet autoconnect on
+pdanet autoconnect status
+pdanet autoconnect list
+```
+
+Changing a trusted profile requires administrative approval through
+`org.pdanet.cli.configure`, including for members of the `pdanet` group.
+The setting is system-wide. Enable it only for a trusted NetworkManager
+profile. The toggle applies to the Wi-Fi profile on the default IPv4 route.
+It is unavailable without NetworkManager and `nmcli`. Manual connections
+and automatic cleanup work independently of NetworkManager.
+
+On the next Wi-Fi activation, the dispatcher queues a systemd job. The
+backend rechecks the active profile UUID and phone proxy before connecting.
+It never switches away from an active USB tunnel. A manual disconnect stays
+in effect until you connect again or NetworkManager activates the profile
+again. Run `pdanet autoconnect off` to forget the current profile, or
+`pdanet autoconnect off UUID` to forget a listed profile while away from it.
+Changing the preference leaves the current connection alone.
+
+While tethering, `pdanet-watch.timer` checks the local phone link about every
+five seconds. A lost link enters **Reconnecting** for a 15-second grace
+period measured from detection. If the same Wi-Fi link returns, the backend
+reapplies PdaNet DNS. If the link stays down, it removes PdaNet's proxy or
+USB configuration and stops the timer. Switching to a different Wi-Fi UUID
+on the same interface triggers cleanup as soon as detected. A terminated
+USB tunnel requires a new `pdanet usb` connection. The tray reports changes
+when running. Cleanup also works with the tray closed.
+
+## Connection health and recovery
+
+```bash
+pdanet status --health
+pdanet status --json --health
+pdanet doctor
+pdanet repair
+```
+
+- The tray checks the phone link every five seconds. On a working link it
+  also sends a small HTTPS HEAD request to `https://example.com` about once
+  a minute. **No internet** means this request failed. Blocking that site can
+  cause a false alarm. Internet failure alone never triggers cleanup.
+- `pdanet doctor` checks installed commands, permissions, system files,
+  service state and NetworkManager availability without elevation. It exits
+  nonzero for detected faults. Missing optional auto-connect support and
+  normal authenticated operation are informational.
+- `pdanet repair` uses the disconnect authorization to clear stale PdaNet
+  services, firewall, DNS and recorded USB state. It refuses to tear down
+  a working link. Use `pdanet off` for an intentional disconnect. If files
+  have unsafe ownership or permissions, reinstall from a trusted checkout.
+- View monitor and dispatcher results with `pdanet logs`. The systemd
+  jobs use the root-owned helper directly. They need no desktop session
+  and leave no monitoring daemon running.
 
 ## Optional system tray
 
@@ -119,19 +169,11 @@ Only one instance runs per session. The tray refuses to run as root.
   only the indicator. **Quit tray** leaves tethering active.
 - Every five seconds the tray reads `pdanet status --json`, including changes
   made from a terminal. The result is one object such as
-  `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`
-  or `error`. Mode is `wifi`, `usb` or `null` when no mode is identified.
-  Wi-Fi status checks the route through the saved interface and opens a
-  short TCP connection to the phone proxy. Use **Test connection** to check
-  Internet access. Plain `pdanet status` shows the detailed report.
-
-### If the hotspot goes offline
-
-Losing Wi-Fi does not stop the proxy services or remove routing and DNS
-settings. The tray shows **Wi-Fi proxy unavailable** and keeps **Disconnect**
-enabled. Rejoining the phone network can restore traffic through the existing
-configuration. Opening the tray only checks status. To stop tethering and
-restore normal networking, choose **Disconnect** or run `pdanet off`.
+  `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`,
+  `reconnecting` or `error`. Mode is `wifi`, `usb` or `null` when no mode is identified.
+  Add `--details` for `wifi_uuid` and `autoconnect` (null when unavailable).
+  Add `--health` instead to include the same details and allow the extra
+  state `no-internet`. The default JSON status performs no Internet probe.
 
 If an upgrade reports `Unsafe PdaNet path: /run/pdanet.lock`, quit the tray
 and rerun `./install.sh --with-tray` from the updated checkout. The installer
@@ -142,7 +184,8 @@ the lock. Start the tray again. Existing passwordless access is preserved.
 
 Run `./uninstall.sh` as the installing user from this checkout. It requests
 PolicyKit authorization to disconnect PdaNet and remove its systemd units,
-configuration, backend, PolicyKit actions and group rule. It also removes the
+configuration, backend, PolicyKit actions, group rule, trusted UUID list,
+dispatcher and timer. It also removes the
 user executables, launcher and autostart entry. Shared packages and group
 memberships stay intact. The group confers no PdaNet permissions after removal.
 Reinstalling the group rule restores access for all remaining members. If you changed the install

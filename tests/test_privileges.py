@@ -15,10 +15,10 @@ HELPER = "/usr/local/libexec/pdanet-privileged"
 class PolicyTests(unittest.TestCase):
     def test_actions(self):
         actions = ET.parse(ROOT / "system/polkit/org.pdanet.cli.policy").findall("action")
-        self.assertEqual(len(actions), 2)
+        self.assertEqual(len(actions), 3)
         for action in actions:
             op = action.get("id").split(".")[-1]
-            self.assertIn(op, ("connect", "disconnect"))
+            self.assertIn(op, ("connect", "disconnect", "configure"))
             self.assertEqual([d.text for d in action.find("defaults")], ["auth_admin"] * 3)
             self.assertEqual({a.get("key"): a.text for a in action.findall("annotate")}, {
                 "org.freedesktop.policykit.exec.path": HELPER,
@@ -65,14 +65,20 @@ class BackendTests(unittest.TestCase):
         shutil.copytree(ROOT / "libexec", self.base / "libexec")
         self.manager = self.base / "system/manage.py"
         # Modify temporary copies, never add a test path override to the real helper.
-        for file in [self.manager, *self.base.glob("libexec/pdanet-*")]:
+        self.dispatcher = self.base / "etc/NetworkManager/dispatcher.d/90-pdanet"
+        self.cli = self.base / "pdanet"
+        shutil.copy(ROOT / "bin/pdanet", self.cli)
+        for file in [self.manager, self.cli, self.base / "system/etc/NetworkManager/dispatcher.d/90-pdanet",
+                     *self.base.glob("libexec/pdanet-*")]:
             data = file.read_text()
             for prefix in ("/usr/local", "/usr/share", "/etc", "/run"):
                 data = data.replace(prefix, str(self.base) + prefix)
             data = data.replace("system" + str(self.base) + "/etc", "system/etc")
             data = data.replace("/usr/sbin:/usr/bin:/sbin:/bin", f"{self.stubs}:/usr/bin:/bin")
-            data = data.replace("EUID == 0", f"EUID == {os.getuid()}")
+            if file != self.cli:
+                data = data.replace("EUID == 0", f"EUID == {os.getuid()}")
             data = data.replace("os.geteuid() != 0", f"os.geteuid() != {os.getuid()}")
+            data = data.replace('stat -c %u -- "$path") != 0', f'stat -c %u -- "$path") != {os.getuid()}')
             data = data.replace("info.st_gid != 0", f"info.st_gid != {os.getgid()}")
             data = data.replace("info.st_uid != 0", f"info.st_uid != {os.getuid()}")
             data = data.replace("reversed((directory, *directory.parents))",
@@ -82,6 +88,8 @@ class BackendTests(unittest.TestCase):
         for name in ("systemctl", "resolvectl", "ip", "nft", "logger", "timeout",
                      "dnscrypt-proxy", "redsocks", "ss", "setpriv", "groupadd", "usermod"):
             self.stub(name)
+        self.stub("timeout", 'if [[ $2 == setpriv ]]; then shift; exec "$@"; fi')
+        self.stub("nmcli")
         self.stub("systemctl", 'if [[ $1 == is-active ]]; then exit 3; fi')
         self.stub("ip", 'if [[ $1 == -4 ]]; then echo "default via 1.2.3.4 dev wlan0"; fi')
         self.stub("ss", 'echo "LISTEN 0 1 localhost:5300"; echo "LISTEN 0 1 localhost:12345"')
@@ -235,6 +243,127 @@ time.sleep(10)
         self.assertIn("adb -s phone forward --remove tcp:4567", trace)
         self.assertIn("resolvectl revert pdanet0", trace)
         self.assertIn("ip -6 route del unreachable ::/1 metric 5", trace)
+
+    def maintain(self, *args):
+        env = self.env.copy()
+        env.pop("PKEXEC_UID")
+        result = subprocess.run([self.helper, "maintain", *args], env=env, text=True,
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wifi_grace(self):
+        self.call("connect", "wifi")
+        self.assertIn("systemctl start pdanet-watch.timer", self.trace.read_text())
+        lost = self.base / "run/pdanet-tproxy/lost"
+        self.stub("timeout", "exit 1")
+        self.maintain("watch")
+        self.assertTrue(lost.exists())
+        self.maintain("watch")
+        self.assertTrue(lost.exists())
+        self.stub("timeout")
+        self.maintain("watch")
+        self.assertFalse(lost.exists())
+        self.assertEqual(self.trace.read_text().count("resolvectl dns wlan0"), 2)
+        self.stub("timeout", "exit 1")
+        lost.write_text("0\n")
+        lost.chmod(0o644)
+        self.maintain("watch")
+        self.assertFalse(lost.parent.exists())
+        self.assertIn("systemctl stop pdanet-watch.timer", self.trace.read_text())
+        self.assertIn("resolvectl revert wlan0", self.trace.read_text())
+
+    def test_usb_lost(self):
+        directory = self.base / "run/pdanet-usb"
+        directory.mkdir(mode=0o755)
+        (directory / "serial").write_text("phone")
+        (directory / "adb-uid").write_text(str(os.getuid()))
+        (directory / "local-port").write_text("4567")
+        for item in directory.iterdir():
+            item.chmod(0o644)
+        self.maintain("watch")
+        self.assertTrue((directory / "lost").is_file())
+        (directory / "lost").write_text("0")
+        self.maintain("watch")
+        self.assertFalse(directory.exists())
+        self.assertNotIn("ip link del", self.trace.read_text())
+        self.assertNotIn("resolvectl revert pdanet0", self.trace.read_text())
+        self.assertIn("adb -s phone forward --remove tcp:4567", self.trace.read_text())
+
+    def test_doctor(self):
+        env = dict(self.env, PDANET_INSTALL_LIBEXEC_DIR=str(self.base / "libexec"),
+                   PATH=f"{self.stubs}:/usr/sbin:/usr/bin:/bin")
+        self.stub("systemctl", 'if [[ $2 != --quiet ]]; then echo inactive; fi')
+        for name in ("curl", "pkexec"):
+            self.stub(name)
+        result = subprocess.run([self.cli, "doctor"], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.helper.chmod(0o777)
+        result = subprocess.run([self.cli, "doctor"], env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsafe", result.stderr)
+        self.assertNotIn("pkexec ", self.trace.read_text())
+
+    def test_dispatcher(self):
+        uuid = "11111111-1111-1111-1111-111111111111"
+        profiles = self.base / "etc/pdanet-autoconnect"
+        profiles.write_text(uuid + "\n")
+        for candidate in ("untrusted", "22222222-2222-2222-2222-222222222222", uuid):
+            subprocess.run([self.dispatcher, "wlan0", "up"], check=True,
+                           env=dict(self.env, CONNECTION_UUID=candidate))
+        self.assertEqual(self.trace.read_text().count("systemctl --no-block start"), 1)
+        self.assertIn("pdanet-auto@" + uuid + ".service", self.trace.read_text())
+        state = self.base / "run/pdanet-tproxy"
+        state.mkdir()
+        (state / "interface").write_text("wlan0\n")
+        for iface in ("eth0", "wlan0"):
+            subprocess.run([self.dispatcher, iface, "down"], check=True)
+        self.assertEqual(self.trace.read_text().count("start pdanet-watch.service"), 1)
+
+    def test_trusted_profile(self):
+        uuid = "11111111-1111-1111-1111-111111111111"
+        other = "22222222-2222-2222-2222-222222222222"
+        self.stub("nmcli", f'echo "{uuid}:802-11-wireless:wlan0"')
+        self.call("maintain", "auto", uuid, status=2)
+        self.call("configure", "on", "../profile", status=2)
+        self.call("configure", "on", other, status=1)
+        self.maintain("auto", uuid)
+        state = self.base / "run/pdanet-tproxy"
+        self.assertFalse(state.exists())
+        self.call("configure", "on", uuid)
+        self.call("configure", "on", uuid)
+        profiles = self.base / "etc/pdanet-autoconnect"
+        self.assertEqual(profiles.read_text(), uuid + "\n")
+        self.maintain("auto", other)
+        self.assertFalse(state.exists())
+        self.maintain("auto", uuid)
+        self.assertEqual((state / "uuid").read_text().strip(), uuid)
+        self.stub("nmcli", f'echo "{other}:802-11-wireless:wlan0"')
+        self.maintain("watch")
+        self.assertFalse(state.exists())
+        self.assertNotIn("resolvectl revert wlan0", self.trace.read_text())
+        self.maintain("auto", uuid)
+        self.assertFalse(state.exists())
+        self.call("configure", "off", uuid)
+        self.assertEqual(profiles.read_text(), "")
+        self.manage("remove")
+        self.assertFalse(profiles.exists())
+
+    def test_repair(self):
+        self.call("connect", "wifi")
+        self.stub("systemctl", '[[ "$*" != *usb* ]]')
+        self.call("disconnect", "repair", status=1)
+        self.assertTrue((self.base / "run/pdanet-tproxy").exists())
+        self.stub("systemctl", 'if [[ $1 == is-active ]]; then exit 3; fi')
+        self.stub("resolvectl", 'if [[ $1 == dns ]]; then echo "Link 1 (wlan0): 127.0.0.1:5300"; fi')
+        self.stub("nft", '[[ $1 != list ]]')
+        self.call("disconnect", "repair")
+        self.assertFalse((self.base / "run/pdanet-tproxy").exists())
+        self.call("disconnect", "repair")
+        self.assertEqual(self.trace.read_text().count("resolvectl revert wlan0"), 1)
+        self.call("connect", "wifi")
+        self.stub("resolvectl", 'echo "Link 1 (wlan0): 192.168.1.1"')
+        self.call("disconnect", "repair")
+        self.assertEqual(self.trace.read_text().count("resolvectl revert wlan0"), 1)
 
     def test_reinstall_remove(self):
         self.manage("install")
