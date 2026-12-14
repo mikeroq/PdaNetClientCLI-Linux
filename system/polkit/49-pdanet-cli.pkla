@@ -1,0 +1,6 @@
+[PdaNet connections]
+Identity=unix-group:pdanet
+Action=org.pdanet.cli.connect;org.pdanet.cli.disconnect
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes

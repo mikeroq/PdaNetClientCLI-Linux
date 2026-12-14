@@ -1,0 +1,257 @@
+"""Exercise real scripts with system destinations and external tools sandboxed."""
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = "/usr/local/libexec/pdanet-privileged"
+
+
+class PolicyTests(unittest.TestCase):
+    def test_actions(self):
+        actions = ET.parse(ROOT / "system/polkit/org.pdanet.cli.policy").findall("action")
+        self.assertEqual(len(actions), 2)
+        for action in actions:
+            op = action.get("id").split(".")[-1]
+            self.assertIn(op, ("connect", "disconnect"))
+            self.assertEqual([d.text for d in action.find("defaults")], ["auth_admin"] * 3)
+            self.assertEqual({a.get("key"): a.text for a in action.findall("annotate")}, {
+                "org.freedesktop.policykit.exec.path": HELPER,
+                "org.freedesktop.policykit.exec.argv1": op,
+            })
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only needed to evaluate the JS rule")
+    def test_group_rule(self):
+        subprocess.run(["node", "-e", """
+const assert = require('assert');
+let rule;
+global.polkit = {addRule: f => rule = f, Result: {YES: 'yes'}};
+require('./system/polkit/49-pdanet-cli.rules');
+function check(id, group, program='/usr/local/libexec/pdanet-privileged', user='root') {
+    return rule({id, lookup: key => ({program, user})[key]},
+                {isInGroup: name => name === group});
+}
+for (const id of ['org.pdanet.cli.connect', 'org.pdanet.cli.disconnect']) {
+    assert.strictEqual(check(id, 'pdanet'), 'yes');
+    assert.strictEqual(check(id, 'users'), undefined);
+    assert.strictEqual(check(id, 'pdanet', '/bin/bash'), undefined);
+    assert.strictEqual(check(id, 'pdanet', undefined, 'other'), undefined);
+}
+for (const id of ['org.freedesktop.policykit.exec', 'org.pdanet.cli.configure']) {
+    assert.strictEqual(check(id, 'pdanet'), undefined);
+}
+"""], check=True, cwd=ROOT)
+
+
+@unittest.skipIf(os.getuid() == 0, "Run the sandbox as a regular user")
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.stubs = self.base / "stubs"
+        self.stubs.mkdir()
+        self.trace = self.base / "trace"
+        self.trace.touch()
+        self.helper = self.base / HELPER[1:]
+        (self.base / "run").mkdir(mode=0o755)
+        self.env = dict(os.environ, PKEXEC_UID=str(os.getuid()))
+        shutil.copytree(ROOT / "system", self.base / "system")
+        shutil.copytree(ROOT / "libexec", self.base / "libexec")
+        self.manager = self.base / "system/manage.py"
+        # Modify temporary copies, never add a test path override to the real helper.
+        for file in [self.manager, *self.base.glob("libexec/pdanet-*")]:
+            data = file.read_text()
+            for prefix in ("/usr/local", "/usr/share", "/etc", "/run"):
+                data = data.replace(prefix, str(self.base) + prefix)
+            data = data.replace("system" + str(self.base) + "/etc", "system/etc")
+            data = data.replace("/usr/sbin:/usr/bin:/sbin:/bin", f"{self.stubs}:/usr/bin:/bin")
+            data = data.replace("EUID == 0", f"EUID == {os.getuid()}")
+            data = data.replace("os.geteuid() != 0", f"os.geteuid() != {os.getuid()}")
+            data = data.replace("info.st_gid != 0", f"info.st_gid != {os.getgid()}")
+            data = data.replace("info.st_uid != 0", f"info.st_uid != {os.getuid()}")
+            data = data.replace("reversed((directory, *directory.parents))",
+                                "reversed([d for d in (directory, *directory.parents) if PROJECT in d.parents])")
+            data = data.replace("os.fchown(fd, 0, 0)", "pass")
+            file.write_text(data)
+        for name in ("systemctl", "resolvectl", "ip", "nft", "logger", "timeout",
+                     "dnscrypt-proxy", "redsocks", "ss", "setpriv", "groupadd", "usermod"):
+            self.stub(name)
+        self.stub("systemctl", 'if [[ $1 == is-active ]]; then exit 3; fi')
+        self.stub("ip", 'if [[ $1 == -4 ]]; then echo "default via 1.2.3.4 dev wlan0"; fi')
+        self.stub("ss", 'echo "LISTEN 0 1 localhost:5300"; echo "LISTEN 0 1 localhost:12345"')
+        self.manage("install")
+
+    def stub(self, name, body=""):
+        path = self.stubs / name
+        path.write_text(f'#!/bin/bash\necho "{name} $*" >> {self.trace}\n{body}\n')
+        path.chmod(0o755)
+
+    def manage(self, op):
+        subprocess.run(["python3", "-IS", self.manager, op], env=self.env,
+                       check=True)
+
+    def call(self, *args, status=0):
+        proc = subprocess.run([self.helper, *args], env=self.env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, status, proc.stderr)
+
+    def test_unprivileged_entry(self):
+        result = subprocess.run([ROOT / "libexec/pdanet-privileged", "connect", "wifi"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PolicyKit authorization", result.stderr)
+
+    def test_invalid(self):
+        for args in [(), ("configure",), ("connect",), ("connect", "wifi", "extra"),
+                     ("disconnect", "usb", "extra"), ("connect", "usb", "-option"),
+                     ("connect", "usb", "phone;id"), ("connect", "usb", "../test")]:
+            self.call(*args, status=2)
+        self.assertNotIn("systemctl start", self.trace.read_text())
+
+    def test_environment_and_lock(self):
+        poison = self.base / "poison"
+        poison.write_text("exit 88")
+        self.env.update(BASH_ENV=str(poison), PATH="/missing", PYTHONPATH=str(self.base),
+                        PDANET_USB_HELPER=str(poison), PDANET_IFACE="other",
+                        PDANET_PROXY_HOST="invalid", PDANET_DNS_PORT="1")
+        self.call("connect", "wifi")
+        self.assertIn("resolvectl dns wlan0 127.0.0.1:5300", self.trace.read_text())
+        with (self.base / "run/pdanet.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.call("disconnect", "all", status=1)
+        self.call("disconnect", "all")
+        self.assertIn("resolvectl revert wlan0", self.trace.read_text())
+
+    def test_rollback(self):
+        self.stub("nft", 'if [[ $1 == -f ]]; then exit 1; fi')
+        self.call("connect", "wifi", status=1)
+        self.assertFalse((self.base / "run/pdanet-tproxy").exists())
+        self.assertIn("systemctl stop pdanet-dnscrypt.service", self.trace.read_text())
+        self.stub("ip", "exit 1")
+        self.stub("setpriv", '''case "$*" in
+          *"shell ss"*) echo "LISTEN 0 1 localhost:8739" ;;
+          *"forward tcp:0"*) echo 999999 ;;
+        esac''')
+        self.call("connect", "usb", "phone", status=1)
+        self.assertFalse((self.base / "run/pdanet-usb").exists())
+        self.assertIn(f"setpriv --reuid={os.getuid()}", self.trace.read_text())
+
+    def test_upgrade_legacy_wifi(self):
+        self.call("connect", "wifi")
+        lock = self.base / "run/pdanet.lock"
+        state = self.base / "run/pdanet-tproxy"
+        interface = state / "interface"
+        inode = lock.stat().st_ino
+        lock.chmod(0o664)
+        state.chmod(0o775)
+        interface.chmod(0o664)
+        self.call("disconnect", "all", status=1)
+        self.manage("install")
+        self.assertEqual(inode, lock.stat().st_ino)
+        for path in (lock, state, interface):
+            self.assertFalse(path.stat().st_mode & 0o022)
+        self.call("disconnect", "all")
+        self.assertFalse(state.exists())
+
+    def test_legacy_migration_rejects_links(self):
+        lock = self.base / "run/pdanet.lock"
+        target = self.base / "unrelated"
+        target.touch()
+        target.chmod(0o664)
+        lock.unlink()
+        lock.symlink_to(target)
+        result = subprocess.run(["python3", "-IS", self.manager, "install"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsafe PdaNet state", result.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o664)
+
+    def test_untrusted_files(self):
+        for filename in ("etc/nftables-pdanet.nft", "usr/local/libexec/pdanet/pdanet-common",
+                         "usr/local/libexec/pdanet/pdanet-usb-helper"):
+            target = self.base / filename
+            target.chmod(0o666)
+            self.call("connect", "wifi", status=1)
+            target.chmod(0o644)
+        (self.base / "run/pdanet-tproxy").symlink_to(self.base)
+        self.call("connect", "wifi", status=1)
+
+    def test_passwordless_reinstall(self):
+        # Simulate NSS and the group database. Both admin commands are stubs.
+        fake = """
+def lookup(name):
+    if "groupadd --system pdanet" not in (PROJECT / "trace").read_text():
+        raise KeyError
+    return grp.struct_group(("pdanet", "x", 4567, []))
+
+grp.getgrnam = lookup
+os.getgrouplist = lambda user, gid: [4567] if "usermod" in (PROJECT / "trace").read_text() else []
+"""
+        self.manager.write_text(self.manager.read_text().replace("def main():", fake + "\ndef main():"))
+        self.stub("pkaction", 'echo "pkaction version 127"')
+        rule = self.base / "usr/share/polkit-1/rules.d/49-pdanet-cli.rules"
+        self.assertFalse(rule.exists())
+        self.manage("passwordless")
+        self.manage("passwordless")
+        trace = self.trace.read_text()
+        self.assertEqual(trace.count("groupadd --system pdanet"), 1)
+        self.assertEqual(trace.count("usermod -aG pdanet --"), 1)
+        self.assertTrue(rule.is_file())
+        self.assertEqual(rule.stat().st_mode & 0o777, 0o644)
+        self.manage("remove")
+        self.assertFalse(rule.exists())
+        self.stub("pkaction", 'echo "pkaction version 0.105"')
+        self.manage("passwordless")
+        legacy = self.base / "etc/polkit-1/localauthority/50-local.d/49-pdanet-cli.pkla"
+        self.assertTrue(legacy.is_file())
+        self.manage("remove")
+        self.assertFalse(legacy.exists())
+
+    def test_usb_cycle(self):
+        marker = self.base / "interface"
+        bridge = self.helper.parent / "pdanet/pdanet-usb-helper"
+        bridge.write_text(f"""import sys, time
+assert sys.flags.isolated and sys.flags.no_site
+assert sys.argv[1:] == ['--connect', '127.0.0.1:4567', '--tun', 'pdanet0']
+open('{marker}', 'w').close()
+time.sleep(10)
+""")
+        self.stub("setpriv", '''case "$*" in
+          *"shell ss"*) echo "LISTEN 0 1 localhost:8739" ;;
+          *"forward tcp:0"*) echo 4567 ;;
+        esac''')
+        self.stub("ip", f'if [[ $1 == link && $2 == show ]]; then test -f {marker}; fi')
+        self.env.update(PDANET_USB_HELPER="/missing", PDANET_USB_IFACE="unsafe")
+        self.call("connect", "usb", "phone")
+        self.assertTrue(marker.exists())
+        self.call("disconnect", "usb")
+        self.assertFalse((self.base / "run/pdanet-usb").exists())
+        trace = self.trace.read_text()
+        self.assertIn("adb -s phone forward --remove tcp:4567", trace)
+        self.assertIn("resolvectl revert pdanet0", trace)
+        self.assertIn("ip -6 route del unreachable ::/1 metric 5", trace)
+
+    def test_reinstall_remove(self):
+        self.manage("install")
+        self.assertEqual(self.helper.stat().st_mode & 0o777, 0o755)
+        unrelated = self.base / "etc/nftables.conf"
+        unrelated.touch()
+        self.call("connect", "wifi")
+        self.manage("remove")
+        self.manage("remove")
+        self.assertTrue(unrelated.exists())
+        self.assertFalse(self.helper.exists())
+        self.assertFalse((self.base / "run/pdanet.lock").exists())
+        self.assertEqual(list(self.base.glob("etc/systemd/system/pdanet-*")), [])
+        self.assertFalse((self.base / "run/pdanet-tproxy").exists())
+        self.assertIn("systemctl disable --now pdanet-redsocks.service", self.trace.read_text())
+        self.assertEqual(list(self.base.glob("usr/share/polkit-1/actions/*")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

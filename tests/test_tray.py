@@ -34,6 +34,13 @@ class TrayTests(unittest.TestCase):
         self.tray.refresh()
         self.complete(("status", "--json"), data)
 
+    def test_status_header(self):
+        self.assertEqual(tray.status_label("disconnected", None), "PdaNet · Disconnected")
+        self.assertEqual(tray.status_label("connected", "wifi"), "PdaNet · Wi-Fi connected")
+        self.assertEqual(tray.status_label("connecting", "usb"), "PdaNet · Connecting USB…")
+        self.assertEqual(tray.status_label("error", "wifi"), "PdaNet · Wi-Fi unavailable")
+        self.assertIn("USB", tray.status_label("disconnecting", "usb"))
+
     def test_transitions_and_exclusion(self):
         self.poll('{"state":"disconnected","mode":null}')
         self.tray.notify.assert_not_called()
@@ -73,24 +80,55 @@ class TrayTests(unittest.TestCase):
         self.assertEqual(tray.commands(*self.tray.current), {"logs": ("logs",)})
         self.assertEqual(tray.commands("error", "usb")["logs"], ("usb", "logs"))
 
-    def test_autostart(self):
+    def test_wifi_unavailable(self):
+        self.poll('{"state":"error","mode":"wifi"}')
+        self.assertIn("unavailable", self.tray.notify.call_args.args[0])
+        self.poll('{"state":"error","mode":"wifi"}')
+        self.assertEqual(self.tray.notify.call_count, 1)
+        self.tray.start("disconnect")
+        self.complete(("off",), "")
+        self.poll('{"state":"disconnected","mode":null}')
+
+    @patch.object(tray, "GLib", create=True)
+    def test_autostart(self, glib):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "autostart" / "org.pdanet.Tray.desktop"
             with patch.object(tray, "AUTOSTART", path):
                 item = Mock()
-                item.get_active.return_value = True
-                self.tray.toggle_login(item)
+                item.get_state.return_value.get_boolean.return_value = False
+                self.tray.toggle_login(item, None)
                 self.assertEqual(path.read_text(), tray.desktop_entry())
-                item.get_active.return_value = False
-                self.tray.toggle_login(item)
+                item.get_state.return_value.get_boolean.return_value = True
+                self.tray.toggle_login(item, None)
                 self.assertFalse(path.exists())
+
+    @patch.object(tray, "Gtk", create=True)
+    @patch.object(tray.os, "isatty")
+    @patch.object(tray.subprocess, "Popen")
+    def test_terminal_launch(self, spawn, isatty, gtk):
+        isatty.return_value = False
+        self.assertFalse(tray.launch_in_background([]))
+        isatty.return_value = True
+        for option in ("--foreground", "--help", "--desktop-entry"):
+            self.assertFalse(tray.launch_in_background([option]))
+        gtk.init_check.return_value = (False, [])
+        with self.assertRaises(SystemExit):
+            tray.launch_in_background([])
+        spawn.assert_not_called()
+        gtk.init_check.return_value = (True, [])
+        self.assertTrue(tray.launch_in_background([]))
+        spawn.assert_called_once_with(
+            [tray.sys.executable, str(tray.EXECUTABLE), "--foreground"],
+            start_new_session=True, stdin=tray.subprocess.DEVNULL,
+            stdout=tray.subprocess.DEVNULL, stderr=tray.subprocess.DEVNULL,
+        )
 
     @patch.object(tray.subprocess, "run")
     def test_invocation(self, run):
         run.return_value = Mock(returncode=0, stdout="output")
         self.assertEqual(tray.run_cli(("on",)), (True, "output"))
         self.assertEqual(run.call_args.args[0], [str(tray.CLI), "on"])
-        self.assertEqual(run.call_args.kwargs["env"]["PDANET_POLKIT"], "1")
+        self.assertNotIn("env", run.call_args.kwargs)
         run.side_effect = FileNotFoundError("missing")
         self.assertEqual(tray.run_cli(("logs",)), (False, "missing"))
 

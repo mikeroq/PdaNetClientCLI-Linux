@@ -2,7 +2,6 @@
 set -Eeuo pipefail
 
 readonly PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly SYSTEM_SOURCE_DIR="$PROJECT_DIR/system/etc"
 readonly USER_BIN_DIR="${PDANET_INSTALL_BIN_DIR:-$HOME/.local/bin}"
 readonly USER_LIBEXEC_DIR="${PDANET_INSTALL_LIBEXEC_DIR:-$HOME/.local/libexec}"
 
@@ -27,46 +26,12 @@ Installs PdaNet and all of its runtime dependencies.
 
 Options:
   --with-tray      Install the optional GTK desktop indicator
+  --passwordless   Grant this user PdaNet connection access through PolicyKit
   --skip-packages  Do not install or verify distribution packages
-  --skip-system    Do not install files under /etc
+  --skip-system    Install user files only (requires an existing backend)
   -h, --help       Show this help
 EOF
 }
-
-install_system_files() {
-  (( EUID == 0 )) || die "--install-system must run as root."
-  [[ -d "$SYSTEM_SOURCE_DIR" ]] || die "Missing system source directory."
-
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/nftables-pdanet.nft" \
-    /etc/nftables-pdanet.nft
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/redsocks-pdanet.conf" \
-    /etc/redsocks-pdanet.conf
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/dnscrypt-proxy-pdanet.toml" \
-    /etc/dnscrypt-proxy-pdanet.toml
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/dnscrypt-proxy-pdanet-usb.toml" \
-    /etc/dnscrypt-proxy-pdanet-usb.toml
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/systemd/system/pdanet-redsocks.service" \
-    /etc/systemd/system/pdanet-redsocks.service
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/systemd/system/pdanet-dnscrypt.service" \
-    /etc/systemd/system/pdanet-dnscrypt.service
-  install -D -m 0644 \
-    "$SYSTEM_SOURCE_DIR/systemd/system/pdanet-usb-dnscrypt.service" \
-    /etc/systemd/system/pdanet-usb-dnscrypt.service
-
-  systemctl daemon-reload
-  ok "Installed system configuration and refreshed systemd."
-}
-
-if [[ "${1:-}" == "--install-system" ]]; then
-  install_system_files
-  exit
-fi
 
 package_is_installed() {
   local manager="$1"
@@ -82,6 +47,7 @@ package_is_installed() {
 
 install_dependencies() {
   local manager manager_path package
+  local PATH=/usr/sbin:/usr/bin:/sbin:/bin
   local -a packages=()
   local -a missing=()
 
@@ -110,11 +76,37 @@ install_dependencies() {
     die "Supported package manager not found (dnf, apt-get, or pacman)."
   fi
 
+  if (( passwordless )); then
+    case "$manager" in
+      apt) packages+=(passwd) ;;
+      dnf) packages+=(shadow-utils) ;;
+      pacman) packages+=(shadow) ;;
+    esac
+  fi
   if (( with_tray )); then
     case "$manager" in
-      dnf) packages+=(python3-gobject gtk3 libayatana-appindicator-gtk3) ;;
-      apt) packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1) ;;
-      pacman) packages+=(python-gobject gtk3 libayatana-appindicator) ;;
+      apt)
+        packages+=(python3-gi gir1.2-gtk-3.0)
+        if apt-cache show gir1.2-ayatanaappindicatorglib-2.0 >/dev/null 2>&1; then
+          packages+=(gir1.2-ayatanaappindicatorglib-2.0 gir1.2-dbusmenu-gtk3-0.4)
+        else
+          packages+=(gir1.2-ayatanaappindicator3-0.1)
+        fi ;;
+      dnf)
+        packages+=(python3-gobject gtk3)
+        if rpm -q libayatana-appindicator-glib >/dev/null 2>&1 ||
+            dnf -q list --available libayatana-appindicator-glib >/dev/null 2>&1; then
+          packages+=(libayatana-appindicator-glib libdbusmenu-gtk3)
+        else
+          packages+=(libayatana-appindicator-gtk3)
+        fi ;;
+      pacman)
+        packages+=(python-gobject gtk3)
+        if pacman -Si libayatana-appindicator-glib >/dev/null 2>&1; then
+          packages+=(libayatana-appindicator-glib libdbusmenu-gtk3)
+        else
+          packages+=(libayatana-appindicator)
+        fi ;;
     esac
   fi
 
@@ -156,6 +148,7 @@ install_user_files() {
   [[ ! -L "$command_target" ]] || unlink -- "$command_target"
   [[ ! -L "$helper_target" ]] || unlink -- "$helper_target"
 
+  install -m 0644 "$PROJECT_DIR/libexec/pdanet-common" "$USER_LIBEXEC_DIR/pdanet-common"
   install -m 0755 "$PROJECT_DIR/bin/pdanet" "$command_target"
   install -m 0755 \
     "$PROJECT_DIR/libexec/pdanet-usb-helper" \
@@ -176,7 +169,7 @@ verify_installation() {
   local required
   local -a required_commands=(
     adb awk bash curl dnscrypt-proxy flock getent grep ip journalctl logger nft
-    nohup python3 redsocks resolvectl ss systemctl timeout
+    nohup python3 redsocks resolvectl ss setpriv systemctl timeout
   )
   local -a missing_commands=()
 
@@ -192,11 +185,13 @@ verify_installation() {
   ok "CLI syntax and USB protocol self-test passed."
 }
 
+passwordless=0
 with_tray=0
 skip_packages=0
 skip_system=0
 while (( $# > 0 )); do
   case "$1" in
+    --passwordless) passwordless=1 ;;
     --with-tray) with_tray=1 ;;
     --skip-packages) skip_packages=1 ;;
     --skip-system) skip_system=1 ;;
@@ -212,20 +207,28 @@ while (( $# > 0 )); do
   shift
 done
 
-if (( with_tray && EUID == 0 )); then
-  die "Install the tray as your desktop user."
+if (( EUID == 0 )); then
+  die "Run install.sh as your desktop user."
+fi
+if (( passwordless && skip_system )); then
+  die "--passwordless requires system installation. Omit --skip-system."
 fi
 info "Installing PdaNet"
 (( skip_packages == 1 )) || install_dependencies
-install_user_files
 
 if (( skip_system == 0 )); then
   command -v pkexec >/dev/null 2>&1 \
     || die "pkexec is required to install files under /etc."
   info "Installing system configuration through PolicyKit"
-  pkexec "$(type -P bash)" "$PROJECT_DIR/install.sh" --install-system
+  operation=install
+  if (( passwordless )); then operation=passwordless; fi
+  pkexec "$(PATH=/usr/sbin:/usr/bin:/sbin:/bin type -P python3)" -IS "$PROJECT_DIR/system/manage.py" "$operation"
+  if (( passwordless )); then
+    ok "PdaNet access granted. Log out and back in to refresh group membership."
+  fi
 fi
 
+install_user_files
 verify_installation
 
 case ":$PATH:" in

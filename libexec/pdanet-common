@@ -1,0 +1,94 @@
+# Shared constants and read-only probes for the CLI and network backend.
+readonly PDANET_PROXY_HOST="${PDANET_PROXY_HOST:-192.168.49.1}"
+readonly PDANET_PROXY_PORT="${PDANET_PROXY_PORT:-8000}"
+readonly PDANET_REDSOCKS_PORT="${PDANET_REDSOCKS_PORT:-12345}"
+readonly PDANET_DNS_PORT="${PDANET_DNS_PORT:-5300}"
+readonly PDANET_NFT_FILE="/etc/nftables-pdanet.nft"
+readonly PDANET_STATE_DIR="/run/pdanet-tproxy"
+readonly PDANET_IFACE_FILE="$PDANET_STATE_DIR/interface"
+readonly REDSOCKS_SERVICE="pdanet-redsocks.service"
+readonly DNS_SERVICE="pdanet-dnscrypt.service"
+readonly USB_DNS_SERVICE="pdanet-usb-dnscrypt.service"
+readonly USB_BRIDGE=/usr/local/libexec/pdanet/pdanet-usb-helper
+readonly PDANET_USB_STATE_DIR="/run/pdanet-usb"
+readonly PDANET_USB_IFACE="${PDANET_USB_IFACE:-pdanet0}"
+readonly USB_OWNER_FILE="$PDANET_USB_STATE_DIR/adb-uid"
+readonly PDANET_USB_ADDRESS="10.1.19.2/24"
+readonly PDANET_USB_SERIAL_FILE="$PDANET_USB_STATE_DIR/serial"
+readonly PDANET_USB_PORT_FILE="$PDANET_USB_STATE_DIR/local-port"
+readonly PDANET_USB_TARGET_FILE="$PDANET_USB_STATE_DIR/remote-target"
+readonly PDANET_USB_PID_FILE="$PDANET_USB_STATE_DIR/helper-pid"
+readonly PDANET_USB_LOG_FILE="$PDANET_USB_STATE_DIR/helper.log"
+readonly PDANET_USB_LAST_LOG_FILE="/run/pdanet-usb-helper.log"
+
+step() {
+  printf '  [%s/%s] %s\n' "$1" "$2" "$3"
+}
+
+ok() {
+  printf '  OK  %s\n' "$*"
+}
+
+warn() {
+  printf '  !!  %s\n' "$*" >&2
+}
+
+die() {
+  printf '  ERROR  %s\n' "$*" >&2
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+proxy_reachable() {
+  timeout "${1:-5}" bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$PDANET_PROXY_HOST" "$PDANET_PROXY_PORT"
+}
+
+services_active() {
+  systemctl is-active --quiet "$REDSOCKS_SERVICE" \
+    && systemctl is-active --quiet "$DNS_SERVICE"
+}
+
+saved_iface() {
+  if [[ -r "$PDANET_IFACE_FILE" ]]; then
+    head -n 1 "$PDANET_IFACE_FILE"
+  fi
+}
+
+usb_saved_value() {
+  local file="$1"
+  if [[ -r "$file" ]]; then
+    head -n 1 "$file"
+  fi
+}
+
+usb_helper_pid() {
+  usb_saved_value "$PDANET_USB_PID_FILE"
+}
+
+usb_helper_running() {
+  local pid
+  local -a argv
+  pid="$(usb_helper_pid)"
+  [[ "$pid" =~ ^[1-9][0-9]{0,8}$ ]] && [[ -r "/proc/$pid/cmdline" ]] || return 1
+  mapfile -d '' -t argv < "/proc/$pid/cmdline" || return 1
+  [[ ${argv[1]-} == -IS && ${argv[2]-} == "$USB_BRIDGE" && ${argv[3]-} == --connect ]]
+}
+
+usb_remote_target() {
+  local serial="$1"
+
+  if adb -s "$serial" shell ss -H -ltn 2>/dev/null \
+      | awk '{ print $4 }' | grep -qE ':8739$'; then
+    printf '%s\n' 'tcp:8739'
+    return
+  fi
+  if adb -s "$serial" shell cat /proc/net/unix 2>/dev/null \
+      | grep -qE '(^|[@/])pdanet([[:space:]]|$)'; then
+    printf '%s\n' 'localabstract:pdanet'
+    return
+  fi
+  die "PdaNet USB is not listening. Enable USB Tether in the phone app first."
+}
