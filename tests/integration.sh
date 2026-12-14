@@ -8,7 +8,7 @@ export PDANET_INSTALL_BIN_DIR="$HOME/test bin" PDANET_INSTALL_LIBEXEC_DIR="$HOME
 export PATH="$sandbox/stubs:$PATH" TRACE="$sandbox/trace"
 mkdir -p "$sandbox"/{stubs,bin,run,home/libexec}
 cp bin/pdanet "$sandbox/bin/"
-sed "s|/run/pdanet|$sandbox/run/pdanet|g" libexec/pdanet-common > "$PDANET_INSTALL_LIBEXEC_DIR/pdanet-common"
+sed "s|/run/pdanet|$sandbox/run/pdanet|g; s|/etc/pdanet-usb-autoconnect|$sandbox/trust|g" libexec/pdanet-common > "$PDANET_INSTALL_LIBEXEC_DIR/pdanet-common"
 cat > "$sandbox/stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$0 $*" >> "$TRACE"
@@ -45,7 +45,7 @@ cat > "$sandbox/stubs/curl" <<'STUB'
 [[ ${NO_INTERNET:-0} == 0 ]]
 STUB
 chmod +x "$sandbox"/stubs/*
-for tool in pkexec resolvectl logger nft dnscrypt-proxy redsocks ss; do
+for tool in pkexec udevadm resolvectl logger nft dnscrypt-proxy redsocks ss; do
   ln -s log "$sandbox/stubs/$tool"
 done
 cli="$sandbox/bin/pdanet"
@@ -71,17 +71,22 @@ unlink "$sandbox/run/pdanet-tproxy/interface"
 rmdir "$sandbox/run/pdanet-tproxy"
 mkdir "$sandbox/run/pdanet-usb"
 (
+  echo phone > "$sandbox/run/pdanet-usb/serial"
+  echo 'phone 1000' > "$sandbox/trust"
   source "$cli"
   systemctl() { echo active; }
   usb_helper_running() { return 0; }
   usb_route_active() { return 0; }
+  [[ $(main status --json --details) == *'"usb_serial":"phone","usb_autoconnect":true}' ]]
+  [[ $(main usb autoconnect list) == phone ]]
+  [[ $(main usb autoconnect status) == "USB auto-connect on for phone" ]]
   [[ $(main status --json) == '{"state":"connected","mode":"usb"}' ]]
 )
 if (( EUID != 0 )); then
-  for cmd in on off restart usb 'usb off' repair 'autoconnect on'; do
+  for cmd in on off restart usb 'usb off' repair 'autoconnect on' 'usb autoconnect on' 'usb autoconnect off phone'; do
     bin/pdanet $cmd
   done
-  for args in 'connect wifi' 'connect usb phone' 'connect restart' 'disconnect all' 'disconnect usb' 'disconnect repair' 'configure on 11111111-1111-1111-1111-111111111111'; do
+  for args in 'connect wifi' 'connect usb phone' 'connect restart' 'disconnect all' 'disconnect usb' 'disconnect repair' 'configure usb-on phone' 'configure usb-off phone' 'configure on 11111111-1111-1111-1111-111111111111'; do
     grep -Fx "$sandbox/stubs/pkexec /usr/local/libexec/pdanet-privileged $args" "$TRACE"
   done
   if ./install.sh --skip-system --passwordless 2>/dev/null; then exit 1; fi

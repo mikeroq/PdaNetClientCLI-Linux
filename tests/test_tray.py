@@ -13,6 +13,15 @@ loader.exec_module(tray)
 
 
 class TrayTests(unittest.TestCase):
+    def test_usb_preference(self):
+        self.poll('{"state":"connected","mode":"usb","usb_serial":"phone","usb_autoconnect":false}')
+        self.tray.usb_auto.get_state.return_value.get_boolean.return_value = False
+        self.tray.start("usb-auto")
+        self.complete(("usb", "autoconnect", "on", "phone"), "")
+        self.poll('{"state":"disconnected","mode":null}')
+        self.tray.start("usb-auto")
+        self.assertFalse(self.queue)
+
     def setUp(self):
         self.tray = tray.Tray.__new__(tray.Tray)
         self.tray.current = None
@@ -20,6 +29,8 @@ class TrayTests(unittest.TestCase):
         self.tray.health_failures = 0
         self.tray.wifi_uuid = None
         self.tray.auto = Mock()
+        self.tray.usb_serial = None
+        self.tray.usb_auto = Mock()
         glib = patch.object(tray, "GLib", create=True)
         glib.start()
         self.addCleanup(glib.stop)

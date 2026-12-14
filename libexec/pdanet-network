@@ -256,6 +256,7 @@ usb_clear_state() {
     rm -f -- "$PDANET_USB_LOG_FILE"
   fi
   rm -f -- \
+    "$PDANET_USB_STATE_DIR/attachment" \
     "$PDANET_USB_STATE_DIR/ipv6-routes" \
     "$PDANET_USB_STATE_DIR/lost" \
     "$USB_OWNER_FILE" \
@@ -305,6 +306,8 @@ usb_start_impl() {
   printf '%s\n' "$ADB_UID" > "$USB_OWNER_FILE" || return
   printf '%s\n' "$serial" > "$PDANET_USB_SERIAL_FILE" || return
   printf '%s\n' "$target" > "$PDANET_USB_TARGET_FILE" || return
+
+  find_attachment "$serial" > "$PDANET_USB_STATE_DIR/attachment" || true
 
   local_port="$(adb -s "$serial" forward tcp:0 "$target" | tr -d '\r')" || return
   [[ "$local_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( local_port <= 65535 )) || {
@@ -379,6 +382,8 @@ usb_turn_on() {
   fi
   printf 'Enabling PdaNet USB\n'
   step 1 4 "Opening an ADB connection to the PdaNet phone service..."
+  # Device removal can stop the systemd job during setup.
+  if [[ ${operation:-} == maintain:usb-auto ]]; then trap 'usb_cleanup; exit 1' TERM; fi
   if ! usb_start_impl "$serial"; then
     if [[ -s "$PDANET_USB_LOG_FILE" ]]; then
       warn "USB helper output:"
@@ -387,6 +392,7 @@ usb_turn_on() {
     usb_cleanup
     die "USB activation failed. Check the phone and run 'pdanet usb test'."
   fi
+  if [[ ${operation:-} == maintain:usb-auto ]]; then trap - TERM; fi
   ok "PdaNet raw-IP tunnel connected."
 
   step 2 4 "Configuring $PDANET_USB_IFACE as ${PDANET_USB_ADDRESS}..."
@@ -410,6 +416,10 @@ usb_turn_off() {
     return
   fi
 
+  if [[ ${operation:-} == disconnect:* ]]; then
+    # Cancel a pending retry for this attachment only.
+    find_attachment "$(saved_value "$PDANET_USB_SERIAL_FILE")" > "$USB_DISCONNECTED" || true
+  fi
   printf 'Disabling PdaNet USB\n'
   step 1 3 "Restoring DNS and stopping the encrypted resolver..."
   resolvectl flush-caches 2>/dev/null || true
@@ -438,6 +448,90 @@ adb() {
   [[ $uid == "$ADB_UID" && $gid =~ ^[0-9]+$ ]] || return 1
   HOME="$home" timeout 8 setpriv --reuid="$uid" --regid="$gid" --clear-groups \
     --no-new-privs adb "$@" 9>&-
+}
+
+readonly USB_DISCONNECTED=/run/pdanet-usb-disconnected
+
+usb_attachment() {
+  local port="$1" serial="$2" device="/sys/bus/usb/devices/$1" number
+  [[ $(saved_value "$device/serial") == "$serial" ]] || return 1
+  number="$(saved_value "$device/devnum")"
+  [[ $number =~ ^[0-9]+$ ]] || return 1
+  printf '%s:%s:%s\n' "$port" "$number" "$serial"
+}
+
+find_attachment() {
+  local device
+  [[ -n $1 ]] || return 1
+  for device in /sys/bus/usb/devices/[0-9]*-*; do
+    usb_attachment "${device##*/}" "$1" && return 0
+  done
+  return 1
+}
+
+configure_usb() {
+  local choice="$1" serial="$2"
+  lock_operation
+  if [[ $choice == usb-on ]]; then
+    [[ $(saved_value "$PDANET_USB_SERIAL_FILE") == "$serial" &&
+       $(saved_value "$USB_OWNER_FILE") == "$ADB_UID" ]] &&
+      usb_helper_running && find_attachment "$serial" >/dev/null &&
+      [[ $(adb -s "$serial" get-state) == device ]] ||
+      die "Connect this authorized USB phone first."
+  fi
+  temp="$(mktemp /etc/.pdanet-usb-autoconnect.XXXXXX)"
+  trap 'rm -f -- "$temp"' EXIT
+  if [[ -f $TRUSTED_USB ]]; then
+    awk -v serial="$serial" '"x"$1 != "x"serial' "$TRUSTED_USB" > "$temp"
+  fi
+  if [[ $choice == usb-on ]]; then printf '%s %s\n' "$serial" "$ADB_UID" >> "$temp"; fi
+  if [[ -s $temp ]]; then
+    chmod 0644 "$temp"
+    mv -fT -- "$temp" "$TRUSTED_USB"
+  else
+    rm -f -- "$temp" "$TRUSTED_USB"
+  fi
+  trap - EXIT
+  ok "USB auto-connect ${choice#usb-} for $serial."
+}
+
+usb_auto_allowed() {
+  local port="$1" serial="$2" attachment="$3"
+  [[ ! -d $PDANET_STATE_DIR &&
+     $(usb_attachment "$port" "$serial") == "$attachment" &&
+     $(saved_value "$USB_DISCONNECTED") != "$attachment" &&
+     $(usb_trusted_uid "$serial") == "$ADB_UID" ]]
+}
+
+auto_connect_usb() {
+  local port="$1" serial attachment attempt current previous
+  serial="$(saved_value "/sys/bus/usb/devices/$port/serial")"
+  [[ $serial =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ ]] || return 0
+  attachment="$(usb_attachment "$port" "$serial")" || return 0
+  ADB_UID="$(usb_trusted_uid "$serial")"
+  [[ $ADB_UID =~ ^[1-9][0-9]{0,9}$ ]] || return 0
+
+  # Never hold the networking lock while Android initializes. Recheck the
+  # attachment, preference and manual disconnect under lock before committing.
+  for attempt in {1..10}; do
+    (( SECONDS < 20 )) || break
+    usb_auto_allowed "$port" "$serial" "$attachment" || return 0
+    if [[ $(adb -s "$serial" get-state 2>/dev/null) == device ]] &&
+        (usb_remote_target "$serial") >/dev/null 2>&1; then
+      lock_operation
+      usb_auto_allowed "$port" "$serial" "$attachment" || return 0
+      current="$(saved_value "$PDANET_USB_SERIAL_FILE")"
+      [[ -z $current || $current == "$serial" ]] || return 0
+      # A rapid replug can beat the watch timer and leave a live helper
+      # attached to the previous ADB transport.
+      previous="$(saved_value "$PDANET_USB_STATE_DIR/attachment")"
+      if [[ -n $previous && $previous != "$attachment" ]]; then usb_cleanup; fi
+      usb_turn_on "$serial"
+      return
+    fi
+    sleep 2
+  done
+  warn "USB phone did not become ready. Check ADB authorization and USB Tether."
 }
 
 configure_profile() {
@@ -557,6 +651,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     disconnect:usb) usb_turn_off ;;
     disconnect:repair) repair ;;
     configure:on|configure:off) configure_profile "$2" "$3" ;;
+    configure:usb-on|configure:usb-off) configure_usb "$2" "$3" ;;
+    maintain:usb-auto) auto_connect_usb "$3" ;;
     maintain:watch) watch_link ;;
     maintain:auto) auto_connect "$3" ;;
     *) exit 2 ;;

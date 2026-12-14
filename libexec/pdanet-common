@@ -128,3 +128,10 @@ wifi_uuid() {
 profile_trusted() {
   [[ -n $1 && -f $TRUSTED_PROFILES ]] && grep -Fxq -- "$1" "$TRUSTED_PROFILES"
 }
+
+readonly TRUSTED_USB=/etc/pdanet-usb-autoconnect
+
+usb_trusted_uid() {
+  [[ -f $TRUSTED_USB ]] || return 0
+  awk -v serial="$1" 'NF == 2 && "x"$1 == "x"serial {print $2; exit}' "$TRUSTED_USB"
+}

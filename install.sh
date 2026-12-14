@@ -56,14 +56,14 @@ install_dependencies() {
     manager_path="$(command -v dnf)"
     packages=(
       android-tools bash coreutils curl dnscrypt-proxy gawk glibc grep
-      iproute nftables polkit python3 redsocks systemd util-linux
+      iproute nftables polkit python3 redsocks systemd systemd-udev util-linux
     )
   elif command -v apt-get >/dev/null 2>&1; then
     manager="apt"
     manager_path="$(command -v apt-get)"
     packages=(
       adb bash coreutils curl dnscrypt-proxy gawk grep iproute2 libc-bin
-      nftables polkitd pkexec python3 redsocks systemd util-linux
+      nftables polkitd pkexec python3 redsocks systemd udev util-linux
     )
   elif command -v pacman >/dev/null 2>&1; then
     manager="pacman"
@@ -168,7 +168,7 @@ verify_installation() {
   local helper_target="$USER_LIBEXEC_DIR/pdanet-usb-helper"
   local required
   local -a required_commands=(
-    adb awk bash curl dnscrypt-proxy flock getent grep ip journalctl logger nft
+    adb awk bash curl dnscrypt-proxy flock getent grep ip journalctl logger nft udevadm
     nohup python3 redsocks resolvectl ss setpriv systemctl timeout
   )
   local -a missing_commands=()
