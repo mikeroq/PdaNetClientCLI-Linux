@@ -441,6 +441,30 @@ time.sleep(10)
         self.call("disconnect", "repair")
         self.assertEqual(self.trace.read_text().count("resolvectl revert wlan0"), 1)
 
+    @unittest.skipUnless(shutil.which("udevadm"), "Requires udevadm test")
+    def test_usb_device_stays_tagged(self):
+        help_text = subprocess.check_output(["udevadm", "test", "--help"], text=True)
+        hub = next(Path("/sys/bus/usb/devices").glob("usb*"), None)
+        if hub is None or "--extra-rules-dir" not in help_text:
+            self.skipTest("Requires a USB root hub and support for extra test rules")
+        # Simulate an Android interface on a hub in udevadm's unprivileged
+        # test run. No phone, installed preference or actual event is needed.
+        rules = self.base / "etc/udev/rules.d"
+        (rules / "89-pdanet-mock.rules").write_text('ENV{ID_USB_INTERFACES}=":ff4201:"\n')
+        rule = rules / "90-pdanet-usb.rules"
+        trust = self.base / "etc/pdanet-usb-autoconnect"
+        rule.write_text(rule.read_text().replace("/etc/pdanet-usb-autoconnect", str(trust)))
+        trust.touch()
+        for event in ("add", "bind", "change"):
+            with self.subTest(event=event):
+                output = subprocess.check_output(
+                    ["udevadm", "test", "-D", rules, "-a", event, hub],
+                    text=True, stderr=subprocess.STDOUT)
+                properties = dict(line.strip().split("=", 1) for line in output.splitlines()
+                                  if "=" in line)
+                self.assertIn("systemd", properties["CURRENT_TAGS"].split(":"))
+                self.assertIn("pdanet-usb-auto@.service", properties["SYSTEMD_WANTS"].split())
+
     def test_reinstall_remove(self):
         self.manage("install")
         self.assertEqual(self.helper.stat().st_mode & 0o777, 0o755)

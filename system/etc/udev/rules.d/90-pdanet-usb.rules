@@ -1,3 +1,7 @@
-# Only USB add events with an Android debugging interface. systemd uses the
-# escaped sysfs path as the instance, so unplugging ends this activation.
-ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TEST=="/etc/pdanet-usb-autoconnect", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pdanet-usb-auto@.service"
+# Android can emit bind and change immediately after add. Keep the device
+# tagged throughout initialization or BindsTo stops the connection job.
+ACTION=="remove", GOTO="pdanet_usb_end"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="systemd", ENV{.PDANET_ADB}="1"
+# systemd acts on these wants when the device first becomes active.
+ENV{.PDANET_ADB}=="1", TEST=="/etc/pdanet-usb-autoconnect", ENV{SYSTEMD_WANTS}+="pdanet-usb-auto@.service"
+LABEL="pdanet_usb_end"
