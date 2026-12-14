@@ -236,7 +236,7 @@ doctor() {
   if [[ $state == *'"state":"error"'* ]]; then
     warn "Inspect 'pdanet status' and 'pdanet logs'. Use 'pdanet repair' for stale state."
     failed=1
-  elif [[ $state != *'"state":"disconnected"'* ]] && ! systemctl is-active --quiet "$WATCH_TIMER"; then
+  elif [[ $state != *'"state":"disconnected"'* && $state != *'"state":"connecting"'* ]] && ! systemctl is-active --quiet "$WATCH_TIMER"; then
     warn "Connection monitoring is inactive."
     failed=1
   fi
@@ -244,7 +244,9 @@ doctor() {
 }
 
 internet_available() {
-  curl -q --noproxy '*' --silent --fail --head --max-time 5 --output /dev/null https://example.com
+  local -a family=()
+  if [[ $1 == '"usb"' ]]; then family=(-4); fi
+  curl -q "${family[@]}" --noproxy '*' --silent --fail --head --max-time 5 --output /dev/null https://example.com
 }
 
 show_status() {
@@ -346,6 +348,16 @@ usb_select_serial() {
   die "Select a device with 'pdanet usb INDEX' or 'pdanet usb test INDEX'."
 }
 
+usb_connecting() {
+  local marker pid
+  for marker in "$USB_CONNECTING".*; do
+    pid="${marker##*.}"
+    # Ignore markers left by a killed job.
+    if [[ $pid =~ ^[1-9][0-9]*$ && -d /proc/$pid ]]; then return 0; fi
+  done
+  return 1
+}
+
 # Poll without contacting ADB or starting its server. Only emit fixed tokens.
 report_state() {
   local wifi="$1" tcp="$2" dns="$3" usb_dns mode=null state=disconnected link_lost=0
@@ -376,7 +388,11 @@ report_state() {
       systemctl is-active --quiet "$WATCH_TIMER" >/dev/null 2>&1; then
     state=reconnecting
   fi
-  if [[ $state == connected && ${4:-} == --health ]] && ! internet_available; then
+  if [[ $mode != '"wifi"' ]] && usb_connecting; then
+    state=connecting
+    mode='"usb"'
+  fi
+  if [[ $state == connected && ${4:-} == --health ]] && ! internet_available "$mode"; then
     state=no-internet
   fi
   if [[ ${5:-} == human ]]; then
@@ -388,7 +404,7 @@ report_state() {
     if [[ -n $uuid ]]; then
       if profile_trusted "$uuid"; then auto=true; else auto=false; fi
     fi
-    if [[ $mode == '"usb"' && $state != reconnecting && $state != error ]]; then
+    if [[ $mode == '"usb"' && ( $state == connected || $state == no-internet ) ]]; then
       serial="$(saved_value "$PDANET_USB_SERIAL_FILE")"
       if [[ $serial =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ ]]; then
         if [[ -n $(usb_trusted_uid "$serial") ]]; then usb_auto=true; else usb_auto=false; fi

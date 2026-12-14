@@ -114,7 +114,8 @@ pdanet usb autoconnect off SERIAL   # Forget a listed phone while unplugged
 On the next USB attachment, udev starts a systemd job. It checks the
 physical USB serial against the saved list, then waits about 20 seconds
 at most under normal ADB response times for authorization and the PdaNet
-service. Keep USB debugging and **USB Tether** enabled. If the phone takes
+service. The first retries come after 0.25, 0.5 and 1 second, then every
+two seconds. Keep USB debugging and **USB Tether** enabled. If the phone takes
 longer, connect manually or replug it. Manual disconnect stays in effect
 until the next USB attachment. Auto-connect leaves active PdaNet Wi-Fi
 and other phones alone. It works with the tray closed.
@@ -154,6 +155,9 @@ pdanet repair
   every ten seconds until the first success. Blocking that site can cause a
   false alarm. Internet failure alone never triggers cleanup. The CLI's
   `--health` option reports the result of a single check immediately.
+- USB setup verifies IPv4 DNS on the tunnel. If the first lookup fails or
+  takes over two seconds, PdaNet retries with a different name for up to
+  13 seconds. If both fail, PdaNet rolls back the USB connection.
 - `pdanet doctor` checks installed commands, permissions, system files,
   service state and NetworkManager availability without elevation. It exits
   nonzero for detected faults. Missing optional auto-connect support and
@@ -203,8 +207,10 @@ Only one instance runs per session. The tray refuses to run as root.
 - **Start at login** adds or removes a per-user XDG autostart entry. It starts
   only the indicator. **Quit tray** leaves tethering active.
 - Every five seconds the tray reads `pdanet status --json`, including changes
-  made from a terminal. The result is one object such as
-  `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`,
+  made from a terminal. USB auto-connect also triggers a refresh when setup
+  starts and ends, so the tray can show **Connecting USB…** while Android
+  initializes. The result is one object such as
+  `{"state":"connected","mode":"wifi"}`. State is `connecting` (automatic USB setup), `connected`, `disconnected`,
   `reconnecting` or `error`. Mode is `wifi`, `usb` or `null` when no mode is identified.
   Add `--details` for `wifi_uuid`, `autoconnect`, `usb_serial` and `usb_autoconnect`.
   An unavailable identifier is empty and its corresponding preference is null.

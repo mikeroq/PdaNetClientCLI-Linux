@@ -99,6 +99,28 @@ class TrayTests(unittest.TestCase):
         self.assertEqual(tray.commands(*self.tray.current), {"logs": ("logs",)})
         self.assertEqual(tray.commands("error", "usb")["logs"], ("usb", "logs"))
 
+    @patch.object(tray, "Gio", create=True)
+    def test_usb_auto_events(self, gio):
+        self.poll('{"state":"disconnected","mode":null}')
+        marker = Mock()
+        marker.get_basename.return_value = "pdanet-usb-connecting.123"
+        events = gio.FileMonitorEvent
+        self.tray.refresh()
+        self.tray.usb_event(None, marker, None, events.CREATED)
+        self.complete(("status", "--json", "--health"), '{"state":"disconnected","mode":null}')
+        self.complete(("status", "--json", "--health"), '{"state":"connecting","mode":"usb"}')
+        self.tray.render.assert_called_with("connecting", "usb")
+        self.assertEqual(tray.commands(*self.tray.current), {"logs": ("usb", "logs")})
+        self.tray.notify.assert_not_called()
+        self.tray.usb_event(None, marker, None, events.DELETED)
+        self.complete(("status", "--json", "--health"), '{"state":"connected","mode":"usb"}')
+        self.tray.notify.assert_called_once_with("Connected via USB")
+
+    def test_usb_auto_failure(self):
+        self.poll('{"state":"connecting","mode":"usb"}')
+        self.poll('{"state":"disconnected","mode":null}')
+        self.assertIn("auto-connect failed", self.tray.notify.call_args.args[0])
+
     def test_slow_dns_after_reconnect(self):
         self.poll('{"state":"disconnected","mode":null}')
         for _ in range(2):

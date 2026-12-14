@@ -65,7 +65,7 @@ if [[ $1 == connect || $2 == auto || $2 == usb-auto ]]; then
     /etc/systemd/system/pdanet-{redsocks,dnscrypt,usb-dnscrypt,watch}.service \
     /etc/systemd/system/pdanet-watch.timer
 fi
-for path in /run/pdanet{.lock,-usb-disconnected,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*}; do
+for path in /run/pdanet{.lock,-usb-connecting.$$,-usb-disconnected,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*}; do
   if [[ -e "$path" || -L "$path" ]]; then trusted "$path"; fi
 done
 

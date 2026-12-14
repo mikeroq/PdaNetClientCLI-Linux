@@ -344,7 +344,12 @@ usb_start_impl() {
   resolvectl domain "$PDANET_USB_IFACE" '~.' || return
   resolvectl default-route "$PDANET_USB_IFACE" yes || return
   resolvectl flush-caches || true
-  timeout 15 resolvectl query example.com >/dev/null || return
+  # The listener can open before the upstream DoH handshake completes.
+  # Verify IPv4 on the tunnel. A fresh name avoids joining a stalled query
+  # in resolved, while keeping the overall verification budget at 15s.
+  if ! timeout 2 resolvectl -4 -i "$PDANET_USB_IFACE" query example.com >/dev/null 2>&1; then
+    timeout 13 resolvectl -4 -i "$PDANET_USB_IFACE" query example.org >/dev/null || return
+  fi
   systemctl start "$WATCH_TIMER" || return
 }
 
@@ -511,9 +516,16 @@ auto_connect_usb() {
   ADB_UID="$(usb_trusted_uid "$serial")"
   [[ $ADB_UID =~ ^[1-9][0-9]{0,9}$ ]] || return 0
 
+  usb_auto_allowed "$port" "$serial" "$attachment" || return 0
+  current="$(saved_value "$PDANET_USB_SERIAL_FILE")"
+  [[ -z $current || $current == "$serial" ]] || return 0
+  # Each systemd job owns its marker, including during a rapid replug.
+  trap 'rm -f -- "$USB_CONNECTING.$$"' EXIT
+  : > "$USB_CONNECTING.$$"
+
   # Never hold the networking lock while Android initializes. Recheck the
   # attachment, preference and manual disconnect under lock before committing.
-  for attempt in {1..10}; do
+  for attempt in {1..13}; do
     (( SECONDS < 20 )) || break
     usb_auto_allowed "$port" "$serial" "$attachment" || return 0
     if [[ $(adb -s "$serial" get-state 2>/dev/null) == device ]] &&
@@ -529,7 +541,13 @@ auto_connect_usb() {
       usb_turn_on "$serial"
       return
     fi
-    sleep 2
+    case "$attempt" in
+      1) sleep 0.25 ;;
+      2) sleep 0.5 ;;
+      3) sleep 1 ;;
+      13) break ;;
+      *) sleep 2 ;;
+    esac
   done
   warn "USB phone did not become ready. Check ADB authorization and USB Tether."
 }

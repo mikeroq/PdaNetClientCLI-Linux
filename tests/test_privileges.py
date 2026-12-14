@@ -247,6 +247,7 @@ time.sleep(10)
         self.assertFalse((self.base / "run/pdanet-usb").exists())
         trace = self.trace.read_text()
         self.assertIn("adb -s phone forward --remove tcp:4567", trace)
+        self.assertNotIn("query example.org", trace)
         self.assertIn("resolvectl revert pdanet0", trace)
         self.assertIn("ip -6 route del unreachable ::/1 metric 5", trace)
 
@@ -292,7 +293,8 @@ time.sleep(10)
         self.stub("sleep", 'if [[ $1 != 2 ]]; then exec /bin/sleep "$@"; fi')
         (self.base / "delay").touch()
         self.maintain(*event)
-        self.assertIn("sleep 2", self.trace.read_text())
+        self.assertIn("sleep 0.25", self.trace.read_text())
+        self.assertFalse(list(self.base.glob("run/pdanet-usb-connecting.*")))
         self.assertTrue(marker.exists())
         self.assertIn(f"--reuid={os.getuid()}", self.trace.read_text())
         # Reattach before the previous tunnel has been cleaned up.
@@ -308,6 +310,23 @@ time.sleep(10)
         self.call("configure", "usb-off", "phone")
         self.assertFalse(trust.exists())
 
+    def test_usb_dns_retry_and_rollback(self):
+        marker = self.usb_fixture()
+        self.stub("timeout", '''
+          if [[ $2 == setpriv ]]; then shift; exec "$@"; fi
+          if [[ $1 == 2 ]]; then exit 124; fi
+        ''')
+        self.call("connect", "usb", "phone")
+        trace = self.trace.read_text()
+        self.assertIn("timeout 2 resolvectl -4 -i pdanet0 query example.com", trace)
+        self.assertIn("timeout 13 resolvectl -4 -i pdanet0 query example.org", trace)
+        self.call("disconnect", "usb")
+        marker.unlink()
+        self.stub("timeout", 'if [[ $2 == setpriv ]]; then shift; exec "$@"; fi; exit 124')
+        self.call("connect", "usb", "phone", status=1)
+        self.assertFalse((self.base / "run/pdanet-usb").exists())
+        self.assertEqual(self.trace.read_text().count("resolvectl revert pdanet0"), 2)
+
     def test_usb_not_ready(self):
         device = self.usb_device()
         trust = self.base / "etc/pdanet-usb-autoconnect"
@@ -317,7 +336,8 @@ time.sleep(10)
         event = ("usb-auto", "/sys/devices/usb1/1-2.3")
         self.stub("setpriv", "echo unauthorized")
         self.maintain(*event)
-        self.assertEqual(self.trace.read_text().count("sleep 2"), 10)
+        self.assertEqual(self.trace.read_text().count("sleep 2"), 9)
+        self.assertFalse(list(self.base.glob("run/pdanet-usb-connecting.*")))
         self.assertNotIn("shell ss", self.trace.read_text())
         self.stub("setpriv", 'if [[ $* == *get-state ]]; then echo device; fi')
         self.maintain(*event)

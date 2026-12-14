@@ -51,6 +51,12 @@ done
 cli="$sandbox/bin/pdanet"
 [[ $(bash "$cli" status --json) == '{"state":"disconnected","mode":null}' ]]
 [[ $(bash "$cli" status) == 'PdaNet proxy: disabled'*'PdaNet USB: disabled'* ]]
+touch "$sandbox/run/pdanet-usb-connecting.99999999"
+[[ $(bash "$cli" status --json) == '{"state":"disconnected","mode":null}' ]]
+touch "$sandbox/run/pdanet-usb-connecting.$$"
+[[ $(bash "$cli" status --json) == '{"state":"connecting","mode":"usb"}' ]]
+[[ $(NO_INTERNET=1 bash "$cli" status --json --health) == *'"state":"connecting"'* ]]
+unlink "$sandbox/run/pdanet-usb-connecting.$$"
 mkdir "$sandbox/run/pdanet-tproxy"
 echo wlan0 > "$sandbox/run/pdanet-tproxy/interface"
 [[ $(bash "$cli" status --json) == '{"state":"error","mode":"wifi"}' ]]

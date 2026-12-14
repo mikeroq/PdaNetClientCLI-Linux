@@ -65,6 +65,7 @@ Terminal=false
 def parse_status(data):
     state, mode = data["state"], data["mode"]
     if (state in ("connected", "no-internet", "reconnecting") and mode in ("wifi", "usb")
+            or state == "connecting" and mode == "usb"
             or state == "disconnected" and mode is None
             or state == "error" and mode in MODES):
         return state, mode
@@ -205,6 +206,14 @@ class Tray:
             self.indicator.set_menu(self.panel_menu)
             self.set_icon = self.indicator.set_icon_full
         self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
+        # A file event only triggers a new CLI sample. Polling still works
+        # if the desktop cannot monitor /run.
+        try:
+            self.monitor = Gio.File.new_for_path("/run").monitor_directory(
+                Gio.FileMonitorFlags.NONE, None)
+            self.monitor.connect("changed", self.usb_event)
+        except GLib.Error:
+            pass
         GLib.timeout_add_seconds(5, self.refresh)
         self.refresh()
 
@@ -244,6 +253,13 @@ class Tray:
         enabled = commands(*self.current) if not self.busy else {}
         for key, item in self.items.items():
             item.set_enabled(key in enabled)
+
+    def usb_event(self, monitor, file, other, event):
+        if (event in (Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.DELETED)
+                and file.get_basename().startswith("pdanet-usb-connecting.")):
+            self.generation += 1
+            self.next_health = 0
+            self.refresh()
 
     def refresh(self):
         if not EXECUTABLE.exists():
@@ -305,7 +321,7 @@ class Tray:
         self.wifi_uuid = uuid
         self.auto.set_state(GLib.Variant.new_boolean(data.get("autoconnect") is True))
         state, mode = snapshot
-        if snapshot != self.current and state != "checking" and (self.current or state == "error"):
+        if snapshot != self.current and state not in ("checking", "connecting") and (self.current or state == "error"):
             if state == "error" and mode == "wifi":
                 self.notify("Wi-Fi proxy unavailable. Rejoin the phone network or choose Disconnect.")
             elif state == "error":
@@ -316,6 +332,8 @@ class Tray:
                 self.notify("Phone link lost. Waiting for it to return…")
             elif state == "connected":
                 self.notify("Connected via " + MODES[mode])
+            elif self.current[0] == "connecting":
+                self.notify("USB auto-connect failed. Check USB debugging and USB Tether.")
             elif self.current[0] == "reconnecting":
                 self.notify("Phone link lost. PdaNet disconnected automatically.")
             elif self.current[1]:

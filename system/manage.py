@@ -124,6 +124,9 @@ def remove():
     for unit in UNITS:
         if (Path("/etc/systemd/system") / unit).is_file() and "@" not in unit:
             subprocess.run(["systemctl", "disable", "--now", unit], check=True)
+    for path in Path("/run").glob("pdanet-usb-connecting.*"):
+        if path.suffix[1:].isdigit():
+            path.unlink(missing_ok=True)
     for path in (RULE, LEGACY, TRUSTED, Path("/etc/pdanet-usb-autoconnect"),
                  Path("/run/pdanet-usb-disconnected"), *reversed(FILES), Path("/run/pdanet-usb-helper.log")):
         if path.parent.exists():
