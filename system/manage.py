@@ -74,6 +74,31 @@ def grant_access(uid):
     install_file(PROJECT / "system/polkit" / rule.name, rule)
 
 
+def migrate_runtime_modes():
+    # Older versions inherited umask 002. Repair only known root:root entries
+    # during administrative setup, without replacing a possibly locked inode.
+    entries = {
+        "/run/pdanet.lock": 0o664,
+        "/run/pdanet-tproxy": 0o775,
+        "/run/pdanet-tproxy/interface": 0o664,
+        "/run/pdanet-usb-helper.log": 0o664,
+    }
+    for name, old_mode in entries.items():
+        try:
+            info = os.lstat(name)
+        except FileNotFoundError:
+            continue
+        directory = old_mode == 0o775
+        valid = stat.S_ISDIR(info.st_mode) if directory else (
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        if not valid or info.st_uid != 0 or info.st_gid != 0 or info.st_mode & 0o002:
+            raise SystemExit(f"Unsafe PdaNet state: {name}")
+        if stat.S_IMODE(info.st_mode) == old_mode:
+            os.chmod(name, old_mode & ~0o020, follow_symlinks=False)
+        elif info.st_mode & 0o020:
+            raise SystemExit(f"Unsafe PdaNet state: {name}")
+
+
 def disconnect():
     # Run the installed helper before deleting anything it needs.
     if Path("/run/pdanet-tproxy").exists() or Path("/run/pdanet-usb").exists():
@@ -109,9 +134,10 @@ def main():
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LC_ALL="C")
     os.chdir("/")
     os.umask(0o022)
+    check_directory(Path("/run"))
+    migrate_runtime_modes()
     if sys.argv[1] == "remove":
         disconnect()
-    check_directory(Path("/run"))
     fd = os.open("/run/pdanet.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "a") as lock:
         try:

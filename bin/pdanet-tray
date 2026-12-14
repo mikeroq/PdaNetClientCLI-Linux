@@ -87,34 +87,56 @@ class Tray:
         self.generation = 0
         self.indicator = Indicator.Indicator.new(
             APP_ID, ICONS["disconnected"], Indicator.IndicatorCategory.APPLICATION_STATUS)
-        menu = Gtk.Menu()
+        self.menu = Gio.Menu()
+        self.actions = Gio.SimpleActionGroup()
+        self.panel_menu = Gtk.Menu()
+        self.panel_menu.insert_action_group("indicator", self.actions)
+        self.panel_rows = {}
 
-        def item(label, callback=None):
-            row = Gtk.MenuItem(label=label)
-            if callback:
-                row.connect("activate", callback)
-            else:
-                row.set_sensitive(False)
-            menu.append(row)
-            return row
+        def add(action, label):
+            key = action.get_name()
+            name = "indicator." + key
+            self.actions.add_action(action)
+            self.menu.append(label, name)
+            row = Gtk.CheckMenuItem if key == "login" else Gtk.MenuItem
+            self.panel_rows[key] = row(label=label, action_name=name)
+            self.panel_menu.append(self.panel_rows[key])
 
-        self.status = item("Checking…")
-        self.mode = item("Mode —")
-        menu.append(Gtk.SeparatorMenuItem())
+        self.displayed = None
         self.items = {}
-        for key, label in (("wifi", "Connect Wi-Fi"), ("usb", "Connect USB"),
+        for key, label in (("status", "Checking…"), ("mode", "Mode —"),
+                           ("wifi", "Connect Wi-Fi"), ("usb", "Connect USB"),
                            ("disconnect", "Disconnect"), ("test", "Test connection"),
                            ("logs", "View logs")):
-            self.items[key] = item(label, lambda _, action=key: self.start(action))
-            self.items[key].set_sensitive(False)
-        menu.append(Gtk.SeparatorMenuItem())
-        toggle = Gtk.CheckMenuItem(label="Start at login")
-        toggle.set_active(AUTOSTART.is_file())
-        toggle.connect("toggled", self.toggle_login)
-        menu.append(toggle)
-        item("Quit", lambda _: app.quit())
-        menu.show_all()
-        self.indicator.set_menu(menu)
+            action = Gio.SimpleAction.new(key, None)
+            action.set_enabled(False)
+            if key not in ("status", "mode"):
+                action.connect("activate", lambda node, _: self.start(node.get_name()))
+                self.items[key] = action
+            add(action, label)
+
+        login = Gio.SimpleAction.new_stateful(
+            "login", None, GLib.Variant.new_boolean(AUTOSTART.is_file()))
+        login.connect("activate", self.toggle_login)
+        add(login, "Start at login")
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: app.quit())
+        add(quit_action, "Quit")
+        self.panel_menu.show_all()
+        if hasattr(self.indicator, "set_actions"):
+            # Xfce 4.20 reads com.canonical.dbusmenu at the indicator's SNI
+            # path. Export the same actions there alongside GLib's GIO menu.
+            if DbusmenuGtk3 is not None:
+                path = "/org/ayatana/appindicator/" + APP_ID.replace(".", "_")
+                self.panel_server = Dbusmenu.Server.new(path)
+                self.panel_server.set_root(DbusmenuGtk3.gtk_parse_menu_structure(self.panel_menu))
+            self.indicator.set_menu(self.menu)
+            self.indicator.set_actions(self.actions)
+            self.set_icon = self.indicator.set_icon
+        else:
+            # Older distributions only package the GTK 3 binding.
+            self.indicator.set_menu(self.panel_menu)
+            self.set_icon = self.indicator.set_icon_full
         self.indicator.set_status(Indicator.IndicatorStatus.ACTIVE)
         GLib.timeout_add_seconds(5, self.refresh)
         self.refresh()
@@ -124,24 +146,35 @@ class Tray:
         notification.set_body(GLib.markup_escape_text(message[:400]))
         self.app.send_notification(None, notification)
 
-    def toggle_login(self, item):
+    def toggle_login(self, action, _):
+        enabled = not action.get_state().get_boolean()
         try:
-            if item.get_active():
+            if enabled:
                 AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
                 AUTOSTART.write_text(desktop_entry())
             elif AUTOSTART.exists():
                 AUTOSTART.unlink()
         except OSError as exc:
-            item.set_active(AUTOSTART.is_file())
             self.notify(str(exc))
+            return
+        action.set_state(GLib.Variant.new_boolean(enabled))
 
     def render(self, state, mode):
-        self.indicator.set_icon_full(ICONS[state], state.title())
-        self.status.set_label(state.title())
-        self.mode.set_label("Mode: " + MODES[mode])
+        if self.displayed != (state, mode):
+            label = state.title()
+            if (state, mode) == ("error", "wifi") and self.current == (state, mode):
+                label = "Wi-Fi proxy unavailable"
+            self.set_icon(ICONS[state], label)
+            self.panel_rows["status"].set_label(label)
+            self.panel_rows["mode"].set_label("Mode: " + MODES[mode])
+            self.menu.remove(1)
+            self.menu.remove(0)
+            self.menu.prepend("Mode: " + MODES[mode], "indicator.mode")
+            self.menu.prepend(label, "indicator.status")
+            self.displayed = state, mode
         enabled = commands(*self.current) if not self.busy else {}
         for key, item in self.items.items():
-            item.set_sensitive(key in enabled)
+            item.set_enabled(key in enabled)
 
     def refresh(self):
         if not EXECUTABLE.exists():
@@ -165,7 +198,9 @@ class Tray:
             snapshot = ("error", None)
         state, mode = snapshot
         if snapshot != self.current and (self.current or state == "error"):
-            if state == "error":
+            if state == "error" and mode == "wifi":
+                self.notify("Wi-Fi proxy unavailable. Rejoin the phone network or choose Disconnect.")
+            elif state == "error":
                 self.notify("Check PdaNet status and logs." if success else output)
             elif state == "connected":
                 self.notify("Connected via " + MODES[mode])
@@ -193,7 +228,7 @@ class Tray:
 
     def finished(self, action, success, output):
         if not success:
-            self.notify(output)
+            self.notify("Disconnect failed: " + output if action == "disconnect" else output)
         elif action == "logs":
             self.show_logs(output)
         elif action == "test":
@@ -231,8 +266,20 @@ if __name__ == "__main__":
         import gi
         gi.require_version("Gtk", "3.0")
         gi.require_version("Gdk", "3.0")
-        gi.require_version("AyatanaAppIndicator3", "0.1")
-        from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
+        try:
+            gi.require_version("AyatanaAppIndicatorGlib", "2.0")
+        except ValueError:
+            gi.require_version("AyatanaAppIndicator3", "0.1")
+            from gi.repository import AyatanaAppIndicator3 as Indicator
+        else:
+            from gi.repository import AyatanaAppIndicatorGlib as Indicator
+            try:
+                gi.require_version("Dbusmenu", "0.4")
+                gi.require_version("DbusmenuGtk3", "0.4")
+                from gi.repository import Dbusmenu, DbusmenuGtk3
+            except (ValueError, ImportError):
+                DbusmenuGtk3 = None
+        from gi.repository import Gio, GLib, Gtk
     except (ImportError, ValueError) as exc:
         sys.exit(f"{exc}. Install tray dependencies with ./install.sh --with-tray")
     app = Gtk.Application(application_id=APP_ID)

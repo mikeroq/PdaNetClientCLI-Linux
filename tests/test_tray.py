@@ -73,16 +73,26 @@ class TrayTests(unittest.TestCase):
         self.assertEqual(tray.commands(*self.tray.current), {"logs": ("logs",)})
         self.assertEqual(tray.commands("error", "usb")["logs"], ("usb", "logs"))
 
-    def test_autostart(self):
+    def test_wifi_unavailable(self):
+        self.poll('{"state":"error","mode":"wifi"}')
+        self.assertIn("unavailable", self.tray.notify.call_args.args[0])
+        self.poll('{"state":"error","mode":"wifi"}')
+        self.assertEqual(self.tray.notify.call_count, 1)
+        self.tray.start("disconnect")
+        self.complete(("off",), "")
+        self.poll('{"state":"disconnected","mode":null}')
+
+    @patch.object(tray, "GLib", create=True)
+    def test_autostart(self, glib):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "autostart" / "org.pdanet.Tray.desktop"
             with patch.object(tray, "AUTOSTART", path):
                 item = Mock()
-                item.get_active.return_value = True
-                self.tray.toggle_login(item)
+                item.get_state.return_value.get_boolean.return_value = False
+                self.tray.toggle_login(item, None)
                 self.assertEqual(path.read_text(), tray.desktop_entry())
-                item.get_active.return_value = False
-                self.tray.toggle_login(item)
+                item.get_state.return_value.get_boolean.return_value = True
+                self.tray.toggle_login(item, None)
                 self.assertFalse(path.exists())
 
     @patch.object(tray.subprocess, "run")

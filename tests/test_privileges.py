@@ -73,6 +73,7 @@ class BackendTests(unittest.TestCase):
             data = data.replace("/usr/sbin:/usr/bin:/sbin:/bin", f"{self.stubs}:/usr/bin:/bin")
             data = data.replace("EUID == 0", f"EUID == {os.getuid()}")
             data = data.replace("os.geteuid() != 0", f"os.geteuid() != {os.getuid()}")
+            data = data.replace("info.st_gid != 0", f"info.st_gid != {os.getgid()}")
             data = data.replace("info.st_uid != 0", f"info.st_uid != {os.getuid()}")
             data = data.replace("reversed((directory, *directory.parents))",
                                 "reversed([d for d in (directory, *directory.parents) if PROJECT in d.parents])")
@@ -139,6 +140,36 @@ class BackendTests(unittest.TestCase):
         self.call("connect", "usb", "phone", status=1)
         self.assertFalse((self.base / "run/pdanet-usb").exists())
         self.assertIn(f"setpriv --reuid={os.getuid()}", self.trace.read_text())
+
+    def test_upgrade_legacy_wifi(self):
+        self.call("connect", "wifi")
+        lock = self.base / "run/pdanet.lock"
+        state = self.base / "run/pdanet-tproxy"
+        interface = state / "interface"
+        inode = lock.stat().st_ino
+        lock.chmod(0o664)
+        state.chmod(0o775)
+        interface.chmod(0o664)
+        self.call("disconnect", "all", status=1)
+        self.manage("install")
+        self.assertEqual(inode, lock.stat().st_ino)
+        for path in (lock, state, interface):
+            self.assertFalse(path.stat().st_mode & 0o022)
+        self.call("disconnect", "all")
+        self.assertFalse(state.exists())
+
+    def test_legacy_migration_rejects_links(self):
+        lock = self.base / "run/pdanet.lock"
+        target = self.base / "unrelated"
+        target.touch()
+        target.chmod(0o664)
+        lock.unlink()
+        lock.symlink_to(target)
+        result = subprocess.run(["python3", "-IS", self.manager, "install"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsafe PdaNet state", result.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o664)
 
     def test_untrusted_files(self):
         for filename in ("etc/nftables-pdanet.nft", "usr/local/libexec/pdanet/pdanet-common",

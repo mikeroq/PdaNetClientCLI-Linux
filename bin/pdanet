@@ -158,20 +158,33 @@ run_speedtest() {
   printf '  Upload:   %s Mbps\n' "$(format_mbps "$upload_speed")"
 }
 
+wifi_reachable() {
+  # A saved interface and active services can outlive the phone's hotspot.
+  local iface="$1" route
+  route="$(ip -4 route get "$PDANET_PROXY_HOST" 2>/dev/null)" || return 1
+  [[ " $route " == *" dev $iface "* && "$route" != *linkdown* ]] || return 1
+  proxy_reachable 2 >/dev/null 2>&1
+}
+
 show_status() {
-  local iface redsocks_state dns_state overall
+  local iface redsocks_state dns_state overall upstream=unchecked
   iface="$(saved_iface)"
   redsocks_state="$(systemctl is-active "$REDSOCKS_SERVICE" 2>/dev/null || true)"
   dns_state="$(systemctl is-active "$DNS_SERVICE" 2>/dev/null || true)"
 
   if [[ -n "$iface" && "$redsocks_state" == active && "$dns_state" == active ]]; then
     overall="enabled"
+    if wifi_reachable "$iface"; then
+      upstream=reachable
+    else
+      upstream=unreachable
+    fi
   else
     overall="disabled"
   fi
 
   if [[ ${1:-} == --json ]]; then
-    status_json "$overall" "$redsocks_state" "$dns_state"
+    status_json "$upstream" "$redsocks_state" "$dns_state"
     return
   fi
 
@@ -180,6 +193,9 @@ show_status() {
   printf '  TCP service:  %s\n' "${redsocks_state:-unknown}"
   printf '  DNS service:  %s\n' "${dns_state:-unknown}"
   printf '  Upstream:     http://%s:%s\n' "$PDANET_PROXY_HOST" "$PDANET_PROXY_PORT"
+  if [[ $overall == enabled ]]; then
+    printf '  Phone proxy:  %s\n' "$upstream"
+  fi
   printf '  Note:         ICMP ping and general UDP are not supported by the upstream proxy.\n'
   printf '\n'
   usb_show_status
@@ -259,7 +275,7 @@ status_json() {
     if [[ "$usb_dns" == active ]] && usb_helper_running && usb_route_active; then
       state=connected
     fi
-  elif [[ "$wifi" == enabled ]]; then
+  elif [[ "$wifi" == reachable ]]; then
     mode='"wifi"'
     state=connected
   elif [[ -d "$PDANET_STATE_DIR" || "$tcp" == active || "$dns" == active ]]; then

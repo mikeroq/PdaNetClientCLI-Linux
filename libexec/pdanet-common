@@ -42,6 +42,10 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
 }
 
+proxy_reachable() {
+  timeout "${1:-5}" bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$PDANET_PROXY_HOST" "$PDANET_PROXY_PORT"
+}
+
 services_active() {
   systemctl is-active --quiet "$REDSOCKS_SERVICE" \
     && systemctl is-active --quiet "$DNS_SERVICE"

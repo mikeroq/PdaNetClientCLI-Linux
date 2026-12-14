@@ -85,9 +85,28 @@ install_dependencies() {
   fi
   if (( with_tray )); then
     case "$manager" in
-      dnf) packages+=(python3-gobject gtk3 libayatana-appindicator-gtk3) ;;
-      apt) packages+=(python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1) ;;
-      pacman) packages+=(python-gobject gtk3 libayatana-appindicator) ;;
+      apt)
+        packages+=(python3-gi gir1.2-gtk-3.0)
+        if apt-cache show gir1.2-ayatanaappindicatorglib-2.0 >/dev/null 2>&1; then
+          packages+=(gir1.2-ayatanaappindicatorglib-2.0 gir1.2-dbusmenu-gtk3-0.4)
+        else
+          packages+=(gir1.2-ayatanaappindicator3-0.1)
+        fi ;;
+      dnf)
+        packages+=(python3-gobject gtk3)
+        if rpm -q libayatana-appindicator-glib >/dev/null 2>&1 ||
+            dnf -q list --available libayatana-appindicator-glib >/dev/null 2>&1; then
+          packages+=(libayatana-appindicator-glib libdbusmenu-gtk3)
+        else
+          packages+=(libayatana-appindicator-gtk3)
+        fi ;;
+      pacman)
+        packages+=(python-gobject gtk3)
+        if pacman -Si libayatana-appindicator-glib >/dev/null 2>&1; then
+          packages+=(libayatana-appindicator-glib libdbusmenu-gtk3)
+        else
+          packages+=(libayatana-appindicator)
+        fi ;;
     esac
   fi
 

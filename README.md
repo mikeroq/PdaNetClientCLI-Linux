@@ -115,8 +115,22 @@ Only one instance runs per session. The tray refuses to run as root.
   made from a terminal. The result is one object such as
   `{"state":"connected","mode":"wifi"}`. State is `connected`, `disconnected`
   or `error`. Mode is `wifi`, `usb` or `null` when no mode is identified.
-  This reports local configuration and service health. Use the connection
-  test to check Internet access. Plain `pdanet status` retains the detailed report.
+  Wi-Fi status checks the route through the saved interface and opens a
+  short TCP connection to the phone proxy. Use **Test connection** to check
+  Internet access. Plain `pdanet status` shows the detailed report.
+
+### If the hotspot goes offline
+
+Losing Wi-Fi does not stop the proxy services or remove routing and DNS
+settings. The tray shows **Wi-Fi proxy unavailable** and keeps **Disconnect**
+enabled. Rejoining the phone network can restore traffic through the existing
+configuration. Opening the tray only checks status. To stop tethering and
+restore normal networking, choose **Disconnect** or run `pdanet off`.
+
+If an upgrade reports `Unsafe PdaNet path: /run/pdanet.lock`, quit the tray
+and rerun `./install.sh --with-tray` from the updated checkout. The installer
+repairs known legacy permissions on root-owned runtime files and preserves
+the lock. Start the tray again. Existing passwordless access is preserved.
 
 ## Removal
 
@@ -144,14 +158,16 @@ For `--passwordless`, the installer also checks for `shadow-utils` on Fedora,
 `passwd` on Debian/Ubuntu or `shadow` on Arch. PolicyKit 0.105 uses the legacy
 local authority file. Modern versions use a JavaScript rule.
 
-Only `--with-tray` adds the following packages for Python GObject bindings,
-GTK 3 and AyatanaAppIndicator.
+The optional tray prefers AyatanaAppIndicatorGlib 2.0. It exports a GIO menu
+and a compatible D-Bus menu for Xfce. Where the new binding is unavailable,
+the installer uses the older GTK indicator package, which may log a deprecation
+warning at startup.
 
-| Distribution | Additional packages |
-| --- | --- |
-| Fedora | `python3-gobject gtk3 libayatana-appindicator-gtk3` |
-| Debian / Ubuntu | `python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1` |
-| Arch | `python-gobject gtk3 libayatana-appindicator` |
+| Distribution | Tray packages with GLib | Older indicator fallback |
+| --- | --- | --- |
+| Fedora | `python3-gobject gtk3 libayatana-appindicator-glib libdbusmenu-gtk3` | `libayatana-appindicator-gtk3` |
+| Debian / Ubuntu | `python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicatorglib-2.0 gir1.2-dbusmenu-gtk3-0.4` | `gir1.2-ayatanaappindicator3-0.1` |
+| Arch | `python-gobject gtk3 libayatana-appindicator-glib libdbusmenu-gtk3` | `libayatana-appindicator` |
 
 The main components are ADB for the USB transport, Python for the USB
 tunnel helper, iproute and nftables for routing, redsocks for Wi-Fi proxy

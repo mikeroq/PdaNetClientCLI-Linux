@@ -26,8 +26,16 @@ cat > "$sandbox/stubs/log" <<'STUB'
 #!/usr/bin/env bash
 echo "$0 $*" >> "$TRACE"
 STUB
+cat > "$sandbox/stubs/ip" <<'STUB'
+#!/usr/bin/env bash
+echo "192.168.49.1 dev ${ROUTE_DEV:-wlan0} ${LINK_STATE:-}"
+STUB
+cat > "$sandbox/stubs/timeout" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 == 2 && ${PHONE_DOWN:-0} == 0 ]]
+STUB
 chmod +x "$sandbox"/stubs/*
-for tool in pkexec resolvectl ip logger nft curl dnscrypt-proxy redsocks ss; do
+for tool in pkexec resolvectl logger nft curl dnscrypt-proxy redsocks ss; do
   ln -s log "$sandbox/stubs/$tool"
 done
 cli="$sandbox/bin/pdanet"
@@ -37,6 +45,11 @@ mkdir "$sandbox/run/pdanet-tproxy"
 echo wlan0 > "$sandbox/run/pdanet-tproxy/interface"
 [[ $(bash "$cli" status --json) == '{"state":"error","mode":"wifi"}' ]]
 export SERVICE_STATE=active
+[[ $(bash "$cli" status --json) == '{"state":"connected","mode":"wifi"}' ]]
+for scenario in PHONE_DOWN=1 ROUTE_DEV=eth0 LINK_STATE=linkdown; do
+  [[ $(env "$scenario" bash "$cli" status --json) == '{"state":"error","mode":"wifi"}' ]]
+done
+[[ $(PHONE_DOWN=1 bash "$cli" status) == *"Phone proxy:  unreachable"* ]]
 [[ $(bash "$cli" status --json) == '{"state":"connected","mode":"wifi"}' ]]
 unset SERVICE_STATE
 unlink "$sandbox/run/pdanet-tproxy/interface"

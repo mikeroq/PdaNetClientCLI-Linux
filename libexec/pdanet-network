@@ -45,10 +45,6 @@ selected_iface() {
   printf '%s\n' "$iface"
 }
 
-proxy_reachable() {
-  timeout 5 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$PDANET_PROXY_HOST" "$PDANET_PROXY_PORT"
-}
-
 wait_for_listener() {
   local port="$1"
   local attempt
