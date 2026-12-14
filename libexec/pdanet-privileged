@@ -1,0 +1,50 @@
+#!/bin/bash -p
+# Only this fixed executable is authorized by the PdaNet actions. Bash -p
+# ignores inherited shell functions, BASH_ENV and shell option variables.
+set -euo pipefail
+(( EUID == 0 )) || { echo 'PdaNet requires PolicyKit authorization.' >&2; exit 1; }
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+cd /
+umask 022
+
+# Never interpret an argument as a command, path, option or shell fragment.
+case "${1-}" in
+  connect)
+    case "${2-}" in
+      wifi|restart) (( $# == 2 )) || exit 2 ;;
+      usb) [[ $# == 3 && $3 =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$ ]] || exit 2 ;;
+      *) exit 2 ;;
+    esac ;;
+  disconnect) [[ $# == 2 && ( $2 == all || $2 == usb ) ]] || exit 2 ;;
+  *) exit 2 ;;
+esac
+
+# Fail closed on unsafe modules, service files or pre-existing runtime state.
+# The installer also checks each parent before publishing the policy.
+trusted() {
+  local path mode
+  for path do
+    mode="$(stat -c %a -- "$path")"
+    if [[ -L "$path" || ! -O "$path" ]] || (( 8#$mode & 022 )); then
+      echo "Unsafe PdaNet path: $path" >&2
+      exit 1
+    fi
+  done
+}
+trusted /usr/local /usr/local/libexec /usr/local/libexec/pdanet \
+  /usr/local/libexec/pdanet/{pdanet-common,pdanet-network,pdanet-usb-helper} /run
+if [[ $1 == connect ]]; then
+  trusted /etc/nftables-pdanet.nft /etc/redsocks-pdanet.conf \
+    /etc/dnscrypt-proxy-pdanet{,-usb}.toml \
+    /etc/systemd/system/pdanet-{redsocks,dnscrypt,usb-dnscrypt}.service
+fi
+for path in /run/pdanet{.lock,-usb-helper.log,-tproxy,-usb,-tproxy/*,-usb/*}; do
+  if [[ -e "$path" || -L "$path" ]]; then trusted "$path"; fi
+done
+
+# pkexec supplies the real caller UID. For a root dispatcher, use an
+# unprivileged ADB client against an already running local ADB server.
+uid="${PKEXEC_UID:-65534}"
+[[ $uid =~ ^[1-9][0-9]{0,9}$ ]] || exit 2
+exec env -i PATH="$PATH" LC_ALL=C HOME=/root ADB_UID="$uid" \
+  bash -p /usr/local/libexec/pdanet/pdanet-network "$@" </dev/null

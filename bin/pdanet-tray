@@ -62,7 +62,7 @@ def run_cli(args):
     try:
         result = subprocess.run(
             [str(CLI), *args], stdin=subprocess.DEVNULL, capture_output=True,
-            text=True, errors="replace", env=dict(os.environ, PDANET_POLKIT="1"),
+            text=True, errors="replace",
             timeout=10 if args[0] == "status" else None,
         )
         if result.returncode:

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>PdaNetClientCLI-Linux</vendor>
+  <action id="org.pdanet.cli.connect">
+    <description>Connect or restart PdaNet tethering</description>
+    <message>Administrator authentication is required to connect PdaNet</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/pdanet-privileged</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">connect</annotate>
+  </action>
+  <action id="org.pdanet.cli.disconnect">
+    <description>Disconnect PdaNet tethering</description>
+    <message>Administrator authentication is required to disconnect PdaNet</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/pdanet-privileged</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">disconnect</annotate>
+  </action>
+</policyconfig>

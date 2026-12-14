@@ -7,24 +7,79 @@ The original CLI was tested on Fedora Linux 43. Desktop and distribution coverag
 
 ## Install
 
-Run:
+Run the installer as your desktop user from a trusted checkout. Disconnect USB
+with the previous CLI before upgrading from an older installation.
 
 ```bash
 ./install.sh
 ```
 
-The installer:
+The default installer performs these steps.
 
-- installs the required packages with DNF, APT, or Pacman;
-- installs `pdanet` to `~/.local/bin`;
-- installs the USB tunnel helper to `~/.local/libexec`;
-- installs nftables, redsocks, dnscrypt-proxy, and systemd configuration
-  under `/etc`;
-- uses PolicyKit (`pkexec`) for privileged operations;
-- validates the CLI and USB protocol codec.
+- Installs the required packages with DNF, APT, or Pacman.
+- Installs `pdanet` to `~/.local/bin`.
+- Installs user-side probes and the isolated USB test helper to `~/.local/libexec`.
+- Installs nftables, redsocks, dnscrypt-proxy, and systemd configuration
+  under `/etc`.
+- Uses PolicyKit (`pkexec`) for privileged operations.
+- Validates the CLI and USB protocol codec.
 
-The systemd services are installed but are not enabled at boot. The CLI
-starts and stops them as needed.
+The systemd services start on demand. All system installations include the
+root-owned connection backend and PolicyKit action definitions. By default,
+connection changes require administrator authentication.
+
+## Passwordless connections
+
+To grant your account access and optionally install the tray, run one command.
+
+```bash
+./install.sh --passwordless
+# Or include the tray
+./install.sh --with-tray --passwordless
+```
+
+Approve the installation and **log out and back in** so the desktop session
+picks up the new `pdanet` group. Check membership with `id -nG`. Run
+`pdanet on`, `pdanet restart`, `pdanet off`, `pdanet usb` and `pdanet usb off`
+as your regular user. The tray uses the same commands and permissions.
+
+The installer creates the system group if needed, adds the account identified
+by PolicyKit and installs a rule for that group. Repeating installation keeps
+existing memberships. A normal upgrade without `--passwordless` preserves
+prior grants. The option works with `--skip-packages`. It requires a system
+installation, so it cannot be combined with `--skip-system`.
+
+### Security model
+
+- Grant membership only to trusted users. **Every member**, including any
+  existing members, can change machine-wide routing and DNS and disconnect
+  another user's session. This permission also applies outside the desktop.
+  An administrator can revoke it with `sudo gpasswd -d USER pdanet`. End the
+  affected user's sessions to refresh membership.
+- PolicyKit grants only `org.pdanet.cli.connect` and
+  `org.pdanet.cli.disconnect`. Both actions bind to
+  `/usr/local/libexec/pdanet-privileged` and a specific first argument.
+  Other users follow the administrator authentication policy. Installation,
+  removal, package changes and group management require separate administrative
+  approval. Review the checkout before granting that approval.
+- The helper accepts fixed operations and a restricted ADB serial. It uses a
+  clean environment, system executable search paths and root-owned modules
+  under `/usr/local/libexec/pdanet/`. It rejects unsafe permissions and
+  symlinks on protected files. The privileged USB bridge runs with isolated
+  Python imports. ADB runs under an unprivileged UID. The backend ignores
+  caller-supplied helper, interface, proxy and interpreter settings.
+- Status, logs, connection tests and USB device selection stay in the user
+  session. No persistent privilege broker or sudoers entry is installed.
+
+### Direct backend interface
+
+A future root-owned NetworkManager dispatcher can execute
+`/usr/local/libexec/pdanet-privileged` directly without a session or
+authentication agent. The complete argument list is `connect wifi`,
+`connect restart`, `connect usb SERIAL`, `disconnect usb` or `disconnect all`.
+For direct USB operation, provide an authorized device serial and a running
+local ADB server. The dispatcher path uses UID 65534 for the ADB client.
+No dispatcher is installed automatically.
 
 ## Optional system tray
 
@@ -49,8 +104,8 @@ Only one instance runs per session. The tray refuses to run as root.
   authorize ADB. With multiple devices, select one in the CLI as described below.
 - The indicator shows the connection mode and changes icon while connecting,
   connected, disconnecting, disconnected or in error. Disconnect before
-  changing modes. The tray invokes the adjacent CLI with `PDANET_POLKIT=1`
-  for desktop authorization. Terminal commands continue to use `sudo` by default.
+  changing modes. The tray invokes the adjacent CLI, which requests PolicyKit
+  authorization for connection changes.
 - **Test connection** runs the CLI's DNS and HTTPS checks on the active
   connection. **View logs** displays the USB helper log in USB mode and the
   service journal otherwise. Journal access depends on your user permissions.
@@ -67,8 +122,10 @@ Only one instance runs per session. The tray refuses to run as root.
 
 Run `./uninstall.sh` as the installing user from this checkout. It requests
 PolicyKit authorization to disconnect PdaNet and remove its systemd units,
-configuration and runtime files. It also removes the user executables, launcher
-and autostart entry. Shared packages stay installed. If you changed the install
+configuration, backend, PolicyKit actions and group rule. It also removes the
+user executables, launcher and autostart entry. Shared packages and group
+memberships stay intact. The group confers no PdaNet permissions after removal.
+Reinstalling the group rule restores access for all remaining members. If you changed the install
 directories or XDG paths, use the same environment for removal. For an inactive
 user-only installation made with `--skip-system`, use `./uninstall.sh --skip-system`.
 
@@ -82,6 +139,10 @@ packages. The exact package names are:
 | Fedora / DNF          | `android-tools bash coreutils curl dnscrypt-proxy gawk glibc grep iproute nftables polkit python3 redsocks systemd util-linux` |
 | Debian / Ubuntu / APT | `adb bash coreutils curl dnscrypt-proxy gawk grep iproute2 libc-bin nftables polkitd pkexec python3 redsocks systemd util-linux`  |
 | Arch / Pacman         | `android-tools bash coreutils curl dnscrypt-proxy gawk glibc grep iproute2 nftables polkit python redsocks systemd util-linux` |
+
+For `--passwordless`, the installer also checks for `shadow-utils` on Fedora,
+`passwd` on Debian/Ubuntu or `shadow` on Arch. PolicyKit 0.105 uses the legacy
+local authority file. Modern versions use a JavaScript rule.
 
 Only `--with-tray` adds the following packages for Python GObject bindings,
 GTK 3 and AyatanaAppIndicator.
@@ -99,7 +160,8 @@ service and DNS management, and PolicyKit for privileged installation. Curl and 
 standard shell utilities are used for connection checks and lifecycle
 management.
 
-For development-only installation without package or system changes:
+For a user-only development installation, run the following command. Connection
+changes require an existing system backend.
 
 ```bash
 ./install.sh --skip-packages --skip-system
@@ -108,7 +170,7 @@ For development-only installation without package or system changes:
 ## How it connects
 
 In Wi-Fi Direct mode, the computer joins the network created by the PdaNet
-phone app. The CLI sends TCP traffic to the phone's HTTP proxy at
+phone app. The backend sends TCP traffic to the phone's HTTP proxy at
 `192.168.49.1:8000`: nftables redirects local TCP connections into
 redsocks, while dnscrypt-proxy supplies DNS. The phone then makes the
 outbound Internet connections on the computer's behalf.
@@ -116,7 +178,7 @@ outbound Internet connections on the computer's behalf.
 In USB mode, ADB forwards a dynamically selected localhost port to the
 PdaNet service listening on the phone. The USB helper performs PdaNet's
 binary handshake, creates the `pdanet0` TUN interface at `10.1.19.2`, and
-encapsulates raw IPv4 packets into PdaNet frames. The CLI installs routes
+encapsulates raw IPv4 packets into PdaNet frames. The backend installs routes
 for that interface and runs a local DNS-over-HTTPS resolver whose TCP
 connection crosses the tunnel. The phone decapsulates the packets, performs
 userspace forwarding, and sends response packets back through the same ADB
@@ -168,12 +230,23 @@ changes and temporary directories for installation and removal.
 ```bash
 bash tests/usb-selection.sh
 bash tests/integration.sh
-python3 tests/test_tray.py
+python3 -m unittest discover -s tests
 ```
+
+The policy rule test uses Node.js when available. Tests use simulated group
+membership and stubbed networking. To validate a deployment, check both a
+member and a nonmember account on a disposable host. Confirm that connection
+changes prompt only the nonmember, that installation still prompts, and that
+both Wi-Fi and USB disconnect cleanly.
 
 ## Files
 
-- `bin/pdanet`: lifecycle CLI for Wi-Fi and USB modes
+- `bin/pdanet` handles user commands and device selection
+- `libexec/pdanet-privileged` validates authorized operations
+- `libexec/pdanet-network` manages Wi-Fi and USB connections
+- `libexec/pdanet-common` holds shared probes and constants
+- `system/manage.py` installs and removes system files with administrator approval
+- `system/polkit` contains the action definitions and group rules
 - `bin/pdanet-tray` runs the optional desktop indicator
 - `uninstall.sh` removes the installation
 - `libexec/pdanet-usb-helper`: Linux TUN to PdaNet protocol bridge

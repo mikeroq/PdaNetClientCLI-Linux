@@ -90,7 +90,7 @@ class TrayTests(unittest.TestCase):
         run.return_value = Mock(returncode=0, stdout="output")
         self.assertEqual(tray.run_cli(("on",)), (True, "output"))
         self.assertEqual(run.call_args.args[0], [str(tray.CLI), "on"])
-        self.assertEqual(run.call_args.kwargs["env"]["PDANET_POLKIT"], "1")
+        self.assertNotIn("env", run.call_args.kwargs)
         run.side_effect = FileNotFoundError("missing")
         self.assertEqual(tray.run_cli(("logs",)), (False, "missing"))
 

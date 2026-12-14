@@ -1,0 +1,9 @@
+polkit.addRule(function(action, subject) {
+    if ((action.id === "org.pdanet.cli.connect" ||
+         action.id === "org.pdanet.cli.disconnect") &&
+        action.lookup("program") === "/usr/local/libexec/pdanet-privileged" &&
+        action.lookup("user") === "root" &&
+        subject.isInGroup("pdanet")) {
+        return polkit.Result.YES;
+    }
+});

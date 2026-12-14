@@ -1,61 +1,22 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly PDANET_PROXY_HOST="${PDANET_PROXY_HOST:-192.168.49.1}"
-readonly PDANET_PROXY_PORT="${PDANET_PROXY_PORT:-8000}"
-readonly PDANET_REDSOCKS_PORT="${PDANET_REDSOCKS_PORT:-12345}"
-readonly PDANET_DNS_PORT="${PDANET_DNS_PORT:-5300}"
-readonly PDANET_NFT_FILE="/etc/nftables-pdanet.nft"
-readonly PDANET_STATE_DIR="/run/pdanet-tproxy"
-readonly PDANET_IFACE_FILE="$PDANET_STATE_DIR/interface"
-readonly REDSOCKS_SERVICE="pdanet-redsocks.service"
-readonly DNS_SERVICE="pdanet-dnscrypt.service"
-readonly USB_DNS_SERVICE="pdanet-usb-dnscrypt.service"
-readonly PDANET_USB_HELPER="${PDANET_USB_HELPER:-$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../libexec/pdanet-usb-helper}"
-readonly PDANET_USB_STATE_DIR="/run/pdanet-usb"
-readonly PDANET_USB_IFACE="${PDANET_USB_IFACE:-pdanet0}"
-readonly PDANET_USB_ADDRESS="10.1.19.2/24"
-readonly PDANET_USB_SERIAL_FILE="$PDANET_USB_STATE_DIR/serial"
-readonly PDANET_USB_PORT_FILE="$PDANET_USB_STATE_DIR/local-port"
-readonly PDANET_USB_TARGET_FILE="$PDANET_USB_STATE_DIR/remote-target"
-readonly PDANET_USB_PID_FILE="$PDANET_USB_STATE_DIR/helper-pid"
-readonly PDANET_USB_LOG_FILE="$PDANET_USB_STATE_DIR/helper.log"
-readonly PDANET_USB_LAST_LOG_FILE="/run/pdanet-usb-helper.log"
-readonly -a PDANET_USB_ROUTES=(
-  "0.0.0.0/1"
-  "128.0.0.0/2"
-  "192.0.0.0/9"
-  "192.128.0.0/11"
-  "192.160.0.0/13"
-  "192.169.0.0/16"
-  "192.170.0.0/15"
-  "192.172.0.0/14"
-  "192.176.0.0/12"
-  "192.192.0.0/10"
-  "193.0.0.0/8"
-  "194.0.0.0/7"
-  "196.0.0.0/6"
-  "200.0.0.0/5"
-  "208.0.0.0/4"
-  "240.0.0.0/4"
-)
-readonly -a PDANET_USB_IPV6_BLOCK_ROUTES=("::/1" "8000::/1")
-
-step() {
-  printf '  [%s/%s] %s\n' "$1" "$2" "$3"
-}
-
-ok() {
-  printf '  OK  %s\n' "$*"
-}
-
-warn() {
-  printf '  !!  %s\n' "$*" >&2
-}
-
-die() {
-  printf '  ERROR  %s\n' "$*" >&2
+if [[ ${BASH_SOURCE[0]} == "$0" && $EUID == 0 ]]; then
+  echo 'Run pdanet as your regular user.' >&2
   exit 1
+fi
+libexec="${PDANET_INSTALL_LIBEXEC_DIR:-$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../libexec}"
+source "$libexec/pdanet-common"
+readonly PDANET_USB_HELPER="${PDANET_USB_HELPER:-$libexec/pdanet-usb-helper}"
+
+privileged() {
+  exec pkexec /usr/local/libexec/pdanet-privileged "$@"
+}
+
+usb_turn_on() {
+  local serial
+  serial="$(usb_select_serial "${1:-}")"
+  privileged connect usb "$serial"
 }
 
 usage() {
@@ -83,96 +44,6 @@ The upstream PdaNet proxy carries TCP, not ICMP or general UDP. Therefore
 "pdanet usb test" does not change the default route or DNS. "pdanet usb"
 does, and may interrupt existing network sessions.
 EOF
-}
-
-require_root() {
-  (( EUID != 0 )) || return 0
-  local -a command=("$(readlink -f -- "$0")" "$@")
-  if [[ "$1" == usb && "$2" == on ]]; then
-    command=("$(type -P env)" "PDANET_ADB_SERIAL=$PDANET_ADB_SERIAL" "${command[@]}")
-  fi
-  if [[ ${PDANET_POLKIT:-0} == 1 ]]; then
-    exec pkexec "${command[@]}"
-  fi
-  exec sudo -- "${command[@]}"
-}
-
-# Hold the same lock across restart, nested cleanup and uninstallation.
-operation_locked=0
-lock_operation() {
-  (( operation_locked == 0 )) || return 0
-  exec 9>/run/pdanet.lock
-  flock -n 9 || die "Another PdaNet operation is in progress."
-  operation_locked=1
-}
-
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
-}
-
-default_iface() {
-  ip -4 route show default | awk 'NR == 1 { print $5 }'
-}
-
-saved_iface() {
-  if [[ -r "$PDANET_IFACE_FILE" ]]; then
-    head -n 1 "$PDANET_IFACE_FILE"
-  fi
-}
-
-selected_iface() {
-  local iface="${PDANET_IFACE:-}"
-  if [[ -z "$iface" ]]; then
-    iface="$(default_iface)"
-  fi
-  [[ -n "$iface" ]] || die "Could not determine the default IPv4 interface."
-  ip link show dev "$iface" >/dev/null 2>&1 || die "Interface does not exist: $iface"
-  printf '%s\n' "$iface"
-}
-
-services_active() {
-  systemctl is-active --quiet "$REDSOCKS_SERVICE" \
-    && systemctl is-active --quiet "$DNS_SERVICE"
-}
-
-proxy_reachable() {
-  timeout 5 bash -c "exec 3<>/dev/tcp/${PDANET_PROXY_HOST}/${PDANET_PROXY_PORT}"
-}
-
-wait_for_listener() {
-  local port="$1"
-  local attempt
-  for attempt in {1..30}; do
-    if ss -H -lnt | awk '{ print $4 }' | grep -qE ":${port}$"; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  return 1
-}
-
-remove_nft() {
-  nft delete table inet pdanet 2>/dev/null || true
-}
-
-stop_services() {
-  systemctl stop "$DNS_SERVICE" "$REDSOCKS_SERVICE" 2>/dev/null || true
-}
-
-clear_state() {
-  rm -f -- "$PDANET_IFACE_FILE"
-  rmdir -- "$PDANET_STATE_DIR" 2>/dev/null || true
-}
-
-rollback_on_failure() {
-  local iface="$1"
-  warn "Activation failed; restoring the previous network state."
-  resolvectl revert "$iface" 2>/dev/null || true
-  resolvectl flush-caches 2>/dev/null || true
-  remove_nft
-  stop_services
-  clear_state
-  logger -t pdanet-cli "activation failed on ${iface}; rolled back" || true
 }
 
 run_test() {
@@ -287,116 +158,6 @@ run_speedtest() {
   printf '  Upload:   %s Mbps\n' "$(format_mbps "$upload_speed")"
 }
 
-turn_on() {
-  local iface
-
-  require_root on
-  lock_operation
-
-  if [[ -d "$PDANET_USB_STATE_DIR" ]] \
-      || systemctl is-active --quiet "$USB_DNS_SERVICE"; then
-    die "USB mode is active. Run 'pdanet usb off' before enabling Wi-Fi proxy mode."
-  fi
-
-  if [[ -n "$(saved_iface)" ]] && services_active; then
-    iface="$(saved_iface)"
-    printf 'PdaNet proxy\n'
-    ok "Already enabled on $iface; no network changes made."
-    run_test
-    return
-  fi
-
-  iface="$(selected_iface)"
-  printf 'Enabling PdaNet proxy on %s\n' "$iface"
-
-  step 1 5 "Checking required tools and PdaNet proxy..."
-  need_cmd curl
-  need_cmd dnscrypt-proxy
-  need_cmd getent
-  need_cmd ip
-  need_cmd nft
-  need_cmd redsocks
-  need_cmd resolvectl
-  need_cmd ss
-  need_cmd systemctl
-  need_cmd timeout
-  [[ -r "$PDANET_NFT_FILE" ]] || die "Missing nftables rules: $PDANET_NFT_FILE"
-  proxy_reachable || die "Proxy is unreachable at ${PDANET_PROXY_HOST}:${PDANET_PROXY_PORT}."
-  ok "PdaNet proxy is reachable."
-
-  mkdir -p -- "$PDANET_STATE_DIR"
-  printf '%s\n' "$iface" > "$PDANET_IFACE_FILE"
-
-  step 2 5 "Starting transparent TCP and encrypted DNS services..."
-  if ! systemctl start "$REDSOCKS_SERVICE" "$DNS_SERVICE"; then
-    rollback_on_failure "$iface"
-    die "Could not start the proxy services."
-  fi
-  if ! wait_for_listener "$PDANET_REDSOCKS_PORT" || ! wait_for_listener "$PDANET_DNS_PORT"; then
-    rollback_on_failure "$iface"
-    die "Proxy services did not open their local ports."
-  fi
-  ok "Proxy services are listening."
-
-  step 3 5 "Routing system TCP and DNS through PdaNet..."
-  remove_nft
-  if ! nft -f "$PDANET_NFT_FILE"; then
-    rollback_on_failure "$iface"
-    die "Could not load the PdaNet nftables rules."
-  fi
-  ok "Transparent routing rules are active."
-
-  step 4 5 "Pointing system DNS at the local encrypted resolver..."
-  if ! resolvectl dns "$iface" "127.0.0.1:${PDANET_DNS_PORT}" \
-    || ! resolvectl domain "$iface" '~.' \
-    || ! resolvectl default-route "$iface" yes; then
-    rollback_on_failure "$iface"
-    die "Could not route system DNS through the local resolver."
-  fi
-  resolvectl flush-caches || true
-  ok "System DNS is routed through PdaNet."
-
-  step 5 5 "Verifying DNS..."
-  if ! timeout 15 resolvectl query example.com >/dev/null; then
-    rollback_on_failure "$iface"
-    die "Transparent DNS verification failed."
-  fi
-
-  logger -t pdanet-cli "enabled on ${iface} via ${PDANET_PROXY_HOST}:${PDANET_PROXY_PORT}" || true
-  ok "PdaNet proxy enabled. TCP and DNS are transparent; external QUIC is disabled."
-}
-
-turn_off() {
-  local iface
-
-  require_root off
-  lock_operation
-  if [[ -d "$PDANET_USB_STATE_DIR" ]]; then
-    usb_turn_off
-  else
-    systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
-  fi
-  iface="$(saved_iface)"
-
-  printf 'Disabling PdaNet proxy\n'
-  step 1 3 "Restoring normal system DNS..."
-  if [[ -n "$iface" ]]; then
-    resolvectl revert "$iface" 2>/dev/null || true
-  fi
-  resolvectl flush-caches 2>/dev/null || true
-  ok "DNS settings restored."
-
-  step 2 3 "Removing transparent routing rules..."
-  remove_nft
-  ok "Routing rules removed."
-
-  step 3 3 "Stopping proxy services..."
-  stop_services
-  clear_state
-  logger -t pdanet-cli "disabled${iface:+ on ${iface}}" || true
-  ok "PdaNet proxy disabled."
-}
-
 show_status() {
   local iface redsocks_state dns_state overall
   iface="$(saved_iface)"
@@ -434,25 +195,6 @@ show_logs() {
   journalctl -u "$REDSOCKS_SERVICE" -u "$DNS_SERVICE" \
     -u "$USB_DNS_SERVICE" \
     -n "$lines" --no-pager
-}
-
-usb_saved_value() {
-  local file="$1"
-  if [[ -r "$file" ]]; then
-    head -n 1 "$file"
-  fi
-}
-
-usb_helper_pid() {
-  usb_saved_value "$PDANET_USB_PID_FILE"
-}
-
-usb_helper_running() {
-  local pid command_line
-  pid="$(usb_helper_pid)"
-  [[ "$pid" =~ ^[0-9]+$ ]] && [[ -r "/proc/$pid/cmdline" ]] || return 1
-  command_line="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-  [[ "$command_line" == *"$PDANET_USB_HELPER"* ]]
 }
 
 usb_select_serial() {
@@ -501,240 +243,6 @@ usb_select_serial() {
     die "Device index $index is not available."
   fi
   die "Select a device with 'pdanet usb INDEX' or 'pdanet usb test INDEX'."
-}
-
-usb_remote_target() {
-  local serial="$1"
-
-  if adb -s "$serial" shell ss -H -ltn 2>/dev/null \
-      | awk '{ print $4 }' | grep -qE ':8739$'; then
-    printf '%s\n' 'tcp:8739'
-    return
-  fi
-  if adb -s "$serial" shell cat /proc/net/unix 2>/dev/null \
-      | grep -qE '(^|[@/])pdanet([[:space:]]|$)'; then
-    printf '%s\n' 'localabstract:pdanet'
-    return
-  fi
-  die "PdaNet USB is not listening. Enable USB Tether in the phone app first."
-}
-
-usb_remove_routes() {
-  local route
-
-  for route in "${PDANET_USB_ROUTES[@]}"; do
-    ip -4 route del "$route" dev "$PDANET_USB_IFACE" 2>/dev/null || true
-  done
-  for route in "${PDANET_USB_IPV6_BLOCK_ROUTES[@]}"; do
-    ip -6 route del unreachable "$route" metric 5 2>/dev/null || true
-  done
-}
-
-usb_stop_helper() {
-  local pid command_line attempt
-
-  pid="$(usb_helper_pid)"
-  if [[ "$pid" =~ ^[0-9]+$ ]] && [[ -r "/proc/$pid/cmdline" ]]; then
-    command_line="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-    if [[ "$command_line" == *"$PDANET_USB_HELPER"* ]]; then
-      kill "$pid" 2>/dev/null || true
-      for attempt in {1..30}; do
-        [[ ! -d "/proc/$pid" ]] && break
-        sleep 0.1
-      done
-      if [[ -d "/proc/$pid" ]]; then
-        kill -KILL "$pid" 2>/dev/null || true
-      fi
-    else
-      warn "Not stopping PID $pid because it is not the PdaNet USB helper."
-    fi
-  fi
-}
-
-usb_remove_forward() {
-  local serial local_port
-
-  serial="$(usb_saved_value "$PDANET_USB_SERIAL_FILE")"
-  local_port="$(usb_saved_value "$PDANET_USB_PORT_FILE")"
-  if [[ -n "$serial" && "$local_port" =~ ^[0-9]+$ ]]; then
-    adb -s "$serial" forward --remove "tcp:$local_port" 2>/dev/null || true
-  fi
-}
-
-usb_clear_state() {
-  if [[ -s "$PDANET_USB_LOG_FILE" ]]; then
-    mv -f -- "$PDANET_USB_LOG_FILE" "$PDANET_USB_LAST_LOG_FILE"
-  else
-    rm -f -- "$PDANET_USB_LOG_FILE"
-  fi
-  rm -f -- \
-    "$PDANET_USB_SERIAL_FILE" \
-    "$PDANET_USB_PORT_FILE" \
-    "$PDANET_USB_TARGET_FILE" \
-    "$PDANET_USB_PID_FILE"
-  rmdir -- "$PDANET_USB_STATE_DIR" 2>/dev/null || true
-}
-
-usb_cleanup() {
-  systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
-  [[ -d "$PDANET_USB_STATE_DIR" ]] || return 0
-  resolvectl revert "$PDANET_USB_IFACE" 2>/dev/null || true
-  resolvectl flush-caches 2>/dev/null || true
-  usb_remove_routes
-  usb_stop_helper
-  usb_remove_forward
-  ip link del "$PDANET_USB_IFACE" 2>/dev/null || true
-  usb_clear_state
-}
-
-usb_add_routes() {
-  local route
-
-  for route in "${PDANET_USB_ROUTES[@]}"; do
-    if ip -4 route show exact "$route" | grep -q .; then
-      warn "A route for $route already exists; refusing to replace it."
-      return 1
-    fi
-    ip -4 route add "$route" dev "$PDANET_USB_IFACE" metric 5 || return
-  done
-  for route in "${PDANET_USB_IPV6_BLOCK_ROUTES[@]}"; do
-    if ip -6 route show exact "$route" | grep -q .; then
-      warn "An IPv6 route for $route already exists; refusing to replace it."
-      return 1
-    fi
-    ip -6 route add unreachable "$route" metric 5 || return
-  done
-}
-
-usb_start_impl() {
-  local serial="$1" target local_port pid attempt
-  target="$(usb_remote_target "$serial")" || return
-
-  mkdir -p -- "$PDANET_USB_STATE_DIR" || return
-  chmod 0755 "$PDANET_USB_STATE_DIR" || return
-  printf '%s\n' "$serial" > "$PDANET_USB_SERIAL_FILE" || return
-  printf '%s\n' "$target" > "$PDANET_USB_TARGET_FILE" || return
-
-  local_port="$(adb -s "$serial" forward tcp:0 "$target" | tr -d '\r')" || return
-  [[ "$local_port" =~ ^[0-9]+$ ]] || {
-    warn "ADB did not return a valid dynamically allocated port: $local_port"
-    return 1
-  }
-  printf '%s\n' "$local_port" > "$PDANET_USB_PORT_FILE" || return
-
-  : > "$PDANET_USB_LOG_FILE" || return
-  chmod 0644 "$PDANET_USB_LOG_FILE" || return
-  nohup "$PDANET_USB_HELPER" \
-    --connect "127.0.0.1:$local_port" \
-    --tun "$PDANET_USB_IFACE" \
-    >> "$PDANET_USB_LOG_FILE" 2>&1 < /dev/null 9>&- &
-  pid=$!
-  printf '%s\n' "$pid" > "$PDANET_USB_PID_FILE" || return
-
-  for attempt in {1..50}; do
-    if ip link show dev "$PDANET_USB_IFACE" >/dev/null 2>&1; then
-      break
-    fi
-    [[ -d "/proc/$pid" ]] || return 1
-    sleep 0.1
-  done
-  ip link show dev "$PDANET_USB_IFACE" >/dev/null 2>&1 || return 1
-  [[ -d "/proc/$pid" ]] || return 1
-
-  ip address replace "$PDANET_USB_ADDRESS" dev "$PDANET_USB_IFACE" || return
-  ip link set dev "$PDANET_USB_IFACE" mtu 1500 up || return
-  usb_add_routes || return
-  systemctl start "$USB_DNS_SERVICE" || return
-  wait_for_listener "$PDANET_DNS_PORT" || return
-  resolvectl dns "$PDANET_USB_IFACE" "127.0.0.1:${PDANET_DNS_PORT}" || return
-  resolvectl domain "$PDANET_USB_IFACE" '~.' || return
-  resolvectl default-route "$PDANET_USB_IFACE" yes || return
-  resolvectl flush-caches || true
-  timeout 15 resolvectl query example.com >/dev/null || return
-}
-
-usb_turn_on() {
-  local serial
-  serial="$(usb_select_serial "${1:-}")" || return
-  PDANET_ADB_SERIAL="$serial" require_root usb on
-  lock_operation
-  [[ -x "$PDANET_USB_HELPER" ]] \
-    || die "Missing executable USB helper: $PDANET_USB_HELPER"
-  need_cmd adb
-  need_cmd dnscrypt-proxy
-  need_cmd ip
-  need_cmd nohup
-  need_cmd resolvectl
-  need_cmd ss
-  need_cmd systemctl
-  need_cmd timeout
-
-  if usb_helper_running \
-      && ip link show dev "$PDANET_USB_IFACE" >/dev/null 2>&1 \
-      && systemctl is-active --quiet "$USB_DNS_SERVICE"; then
-    printf 'PdaNet USB\n'
-    ok "Already enabled on $PDANET_USB_IFACE; no network changes made."
-    return
-  fi
-  if [[ -n "$(saved_iface)" ]] \
-      || systemctl is-active --quiet "$REDSOCKS_SERVICE" \
-      || systemctl is-active --quiet "$DNS_SERVICE"; then
-    die "Wi-Fi proxy mode is active. Run 'pdanet off' before enabling USB mode."
-  fi
-
-  usb_cleanup
-  printf 'Enabling PdaNet USB\n'
-  step 1 4 "Opening an ADB connection to the PdaNet phone service..."
-  if ! usb_start_impl "$serial"; then
-    if [[ -s "$PDANET_USB_LOG_FILE" ]]; then
-      warn "USB helper output:"
-      tail -n 20 "$PDANET_USB_LOG_FILE" >&2
-    fi
-    usb_cleanup
-    die "USB activation failed. Check the phone and run 'pdanet usb test'."
-  fi
-  ok "PdaNet raw-IP tunnel connected."
-
-  step 2 4 "Configuring $PDANET_USB_IFACE as ${PDANET_USB_ADDRESS}..."
-  ok "TUN interface is up with MTU 1500."
-
-  step 3 4 "Installing scoped IPv4 routes and blocking IPv6 bypass..."
-  ok "Internet routes now prefer the PdaNet tunnel; local 192.168/16 is preserved."
-
-  step 4 4 "Routing system DNS through the local encrypted resolver..."
-  logger -t pdanet-cli "USB enabled on ${PDANET_USB_IFACE}" || true
-  ok "PdaNet USB enabled."
-}
-
-usb_turn_off() {
-  require_root usb off
-  lock_operation
-
-  if [[ ! -d "$PDANET_USB_STATE_DIR" ]]; then
-    systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
-    printf 'PdaNet USB\n'
-    ok "Already disabled; no network changes made."
-    return
-  fi
-
-  printf 'Disabling PdaNet USB\n'
-  step 1 3 "Restoring DNS and stopping the encrypted resolver..."
-  resolvectl revert "$PDANET_USB_IFACE" 2>/dev/null || true
-  resolvectl flush-caches 2>/dev/null || true
-  systemctl stop "$USB_DNS_SERVICE" 2>/dev/null || true
-  usb_remove_routes
-  ok "USB routes and DNS service removed."
-
-  step 2 3 "Stopping the TUN helper..."
-  usb_stop_helper
-  ip link del "$PDANET_USB_IFACE" 2>/dev/null || true
-  ok "USB helper stopped."
-
-  step 3 3 "Removing the owned ADB forward..."
-  usb_remove_forward
-  usb_clear_state
-  logger -t pdanet-cli "USB disabled" || true
-  ok "PdaNet USB disabled."
 }
 
 usb_route_active() {
@@ -844,7 +352,7 @@ usb_show_logs() {
 usb_main() {
   case "${1:-on}" in
     on|start) usb_turn_on "${2:-}" ;;
-    off|stop) usb_turn_off ;;
+    off|stop) privileged disconnect usb ;;
     status) usb_show_status ;;
     test) usb_run_test "${2:-}" ;;
     logs) usb_show_logs "${2:-80}" ;;
@@ -861,14 +369,16 @@ usb_main() {
 
 main() {
   case "${1:-help}" in
-    on) turn_on ;;
-    off) turn_off ;;
-    restart)
-      require_root restart
-      lock_operation
-      turn_off
-      turn_on
+    on)
+      if [[ -n "$(saved_iface)" ]] && services_active; then
+        ok "Already enabled on $(saved_iface); no network changes made."
+        run_test
+      else
+        privileged connect wifi
+      fi
       ;;
+    off) privileged disconnect all ;;
+    restart) privileged connect restart ;;
     status) show_status "${2:-}" ;;
     test) run_test ;;
     speedtest|speed) run_speedtest ;;
@@ -882,4 +392,6 @@ main() {
   esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -6,13 +6,9 @@ trap 'rm -rf -- "$sandbox"' EXIT
 export HOME="$sandbox/home" XDG_DATA_HOME="$sandbox/data" XDG_CONFIG_HOME="$sandbox/config"
 export PDANET_INSTALL_BIN_DIR="$HOME/test bin" PDANET_INSTALL_LIBEXEC_DIR="$HOME/libexec"
 export PATH="$sandbox/stubs:$PATH" TRACE="$sandbox/trace"
-mkdir -p "$sandbox"/{stubs,bin,run,etc/systemd/system}
-# Redirect every privileged file operation into the sandbox.
-for script in bin/pdanet install.sh uninstall.sh; do
-  sed -e "s|/run/pdanet|$sandbox/run/pdanet|g" -e "s|/etc/|$sandbox/etc/|g" \
-      -e 's/(( EUID == 0/(( 1/g' -e 's/(( EUID != 0 ))/(( 0 ))/g' \
-      "$script" > "$sandbox/$script"
-done
+mkdir -p "$sandbox"/{stubs,bin,run,home/libexec}
+cp bin/pdanet "$sandbox/bin/"
+sed "s|/run/pdanet|$sandbox/run/pdanet|g" libexec/pdanet-common > "$PDANET_INSTALL_LIBEXEC_DIR/pdanet-common"
 cat > "$sandbox/stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$0 $*" >> "$TRACE"
@@ -43,21 +39,8 @@ echo wlan0 > "$sandbox/run/pdanet-tproxy/interface"
 export SERVICE_STATE=active
 [[ $(bash "$cli" status --json) == '{"state":"connected","mode":"wifi"}' ]]
 unset SERVICE_STATE
-(
-  source "$cli"
-  lock_operation
-  if bash "$cli" off 2>"$sandbox/error"; then exit 1; fi
-  grep -q 'operation is in progress' "$sandbox/error"
-)
-ln -s "$PWD/system" "$sandbox/system"
-bash "$sandbox/install.sh" --install-system
-[[ $(find "$sandbox/etc" -type f | wc -l) == 7 ]]
-touch "$sandbox/etc/nftables.conf"
-bash "$sandbox/uninstall.sh" --remove-system "$sandbox/helper"
-grep -q 'resolvectl revert wlan0' "$TRACE"
-grep -q 'systemctl disable --now pdanet-redsocks.service' "$TRACE"
-[[ $(find "$sandbox/etc" -type f) == "$sandbox/etc/nftables.conf" ]]
-[[ ! -d "$sandbox/run/pdanet-tproxy" ]]
+unlink "$sandbox/run/pdanet-tproxy/interface"
+rmdir "$sandbox/run/pdanet-tproxy"
 mkdir "$sandbox/run/pdanet-usb"
 (
   source "$cli"
@@ -66,23 +49,25 @@ mkdir "$sandbox/run/pdanet-usb"
   usb_route_active() { return 0; }
   [[ $(main status --json) == '{"state":"connected","mode":"usb"}' ]]
 )
-bash "$sandbox/uninstall.sh" --remove-system "$sandbox/helper"
-[[ ! -d "$sandbox/run/pdanet-usb" ]]
-[[ $(grep -c 'resolvectl revert' "$TRACE") == 2 ]]
-grep -q 'resolvectl revert pdanet0' "$TRACE"
 if (( EUID != 0 )); then
-  PDANET_POLKIT=1 bin/pdanet on
-  PDANET_POLKIT=1 bin/pdanet usb
-  grep -q 'pkexec .*pdanet on$' "$TRACE"
-  grep -q 'pkexec .*env PDANET_ADB_SERIAL=phone .*pdanet usb on$' "$TRACE"
+  for cmd in on off restart usb 'usb off'; do
+    bin/pdanet $cmd
+  done
+  for args in 'connect wifi' 'connect usb phone' 'connect restart' 'disconnect all' 'disconnect usb'; do
+    grep -Fx "$sandbox/stubs/pkexec /usr/local/libexec/pdanet-privileged $args" "$TRACE"
+  done
+  if ./install.sh --skip-system --passwordless 2>/dev/null; then exit 1; fi
   ./install.sh --skip-system --skip-packages
   [[ ! -e "$PDANET_INSTALL_BIN_DIR/pdanet-tray" ]]
-  ./install.sh --skip-system --skip-packages --with-tray
+  ./install.sh --passwordless --skip-packages --with-tray
+  grep -q 'manage.py passwordless$' "$TRACE"
   desktop="$XDG_DATA_HOME/applications/org.pdanet.Tray.desktop"
   grep -Fx "Exec=\"$PDANET_INSTALL_BIN_DIR/pdanet-tray\"" "$desktop"
   mkdir -p "$XDG_CONFIG_HOME/autostart"
   cp "$desktop" "$XDG_CONFIG_HOME/autostart/"
   touch "$PDANET_INSTALL_BIN_DIR/other"
+  ./uninstall.sh
+  grep -q 'manage.py remove$' "$TRACE"
   ./uninstall.sh --skip-system
   [[ ! -e "$desktop" && ! -e "$XDG_CONFIG_HOME/autostart/org.pdanet.Tray.desktop" ]]
   [[ ! -e "$PDANET_INSTALL_LIBEXEC_DIR/pdanet-usb-helper" ]]
